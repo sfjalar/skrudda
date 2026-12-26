@@ -1,15 +1,26 @@
 import { sanitizeHtml } from './sanitizer.js';
 
 export const STORAGE_KEY = 'skrudda_notebooks_v1';
+export const STORAGE_INDEX_KEY = 'skrudda_notebooks_index_v2';
+export const STORAGE_BODY_KEY_PREFIX = 'skrudda_notebook_body_v2:';
 
 const memoryStore = new Map();
 let customAdapter = null;
 
 /**
+ * Returns the per-notebook HTML body storage key for a notebook ID.
+ * @param {string} id
+ * @returns {string}
+ */
+export function getNotebookBodyKey(id) {
+  return `${STORAGE_BODY_KEY_PREFIX}${String(id ?? '')}`;
+}
+
+/**
  * Replaces the underlying storage adapter (primarily for unit tests).
- * Adapter contract: `{ async get(key) -> value|undefined, async set(key, value) -> void }`.
+ * Adapter contract: `{ async get(key) -> value|undefined, async set(key, value) -> void, async remove?(key) -> void }`.
  * Pass `null` to restore default Chrome/localStorage/memory resolution.
- * @param {{ get: (key: string) => any, set: (key: string, value: any) => any } | null} adapter
+ * @param {{ get: (key: string) => any, set: (key: string, value: any) => any, remove?: (key: string) => any, sanitize?: (html: string) => string } | null} adapter
  */
 export function setStorageAdapter(adapter) {
   customAdapter = adapter || null;
@@ -30,6 +41,9 @@ function getAdapter() {
       async set(key, value) {
         await area.set({ [key]: value });
       },
+      async remove(key) {
+        await area.remove(key);
+      },
     };
   }
 
@@ -47,6 +61,9 @@ function getAdapter() {
       async set(key, value) {
         globalThis.localStorage.setItem(key, JSON.stringify(value));
       },
+      async remove(key) {
+        globalThis.localStorage.removeItem(key);
+      },
     };
   }
 
@@ -57,7 +74,22 @@ function getAdapter() {
     async set(key, value) {
       memoryStore.set(key, value);
     },
+    async remove(key) {
+      memoryStore.delete(key);
+    },
   };
+}
+
+async function removeKey(adapter, key) {
+  if (typeof adapter.remove === 'function') {
+    await adapter.remove(key);
+    return;
+  }
+  await adapter.set(key, undefined);
+}
+
+function getSanitizer(adapter) {
+  return typeof adapter?.sanitize === 'function' ? adapter.sanitize : sanitizeHtml;
 }
 
 function normalizeTitle(value) {
@@ -65,7 +97,7 @@ function normalizeTitle(value) {
   return value.replace(/\r?\n/g, ' ').trim();
 }
 
-function normalizeNotebook(raw) {
+function normalizeMetadata(raw) {
   if (!raw || typeof raw !== 'object') return null;
 
   const id = typeof raw.id === 'string' && raw.id.trim().length > 0 ? raw.id : '';
@@ -87,43 +119,118 @@ function normalizeNotebook(raw) {
   return {
     id,
     title: normalizeTitle(raw.title),
-    html: sanitizeHtml(typeof raw.html === 'string' ? raw.html : ''),
     createdAt,
     updatedAt,
   };
 }
 
-function normalizeAndSortList(rawList) {
+function compareMetadataDesc(a, b) {
+  return b.updatedAt - a.updatedAt || b.createdAt - a.createdAt;
+}
+
+function normalizeAndSortIndex(rawList) {
   if (!Array.isArray(rawList)) return [];
 
   const normalized = [];
   for (const item of rawList) {
-    const nb = normalizeNotebook(item);
-    if (nb) normalized.push(nb);
+    const meta = normalizeMetadata(item);
+    if (meta) normalized.push(meta);
   }
 
-  return normalized.sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+  normalized.sort(compareMetadataDesc);
+
+  const seen = new Set();
+  const deduped = [];
+  for (const meta of normalized) {
+    if (seen.has(meta.id)) continue;
+    seen.add(meta.id);
+    deduped.push(meta);
+  }
+  return deduped;
+}
+
+function normalizeBody(rawBody, sanitize) {
+  if (typeof rawBody !== 'string' || rawBody.length === 0) return '';
+  return sanitize(rawBody);
+}
+
+async function migrateLegacyNotebooks(adapter, rawLegacy) {
+  if (!Array.isArray(rawLegacy)) {
+    await adapter.set(STORAGE_INDEX_KEY, []);
+    await removeKey(adapter, STORAGE_KEY);
+    return [];
+  }
+
+  const sanitize = getSanitizer(adapter);
+  const records = [];
+  for (const item of rawLegacy) {
+    const meta = normalizeMetadata(item);
+    if (!meta) continue;
+    records.push({
+      meta,
+      rawHtml: item.html,
+    });
+  }
+
+  records.sort((a, b) => compareMetadataDesc(a.meta, b.meta));
+
+  const seen = new Set();
+  const index = [];
+  for (const record of records) {
+    if (seen.has(record.meta.id)) continue;
+    seen.add(record.meta.id);
+
+    const html = normalizeBody(record.rawHtml, sanitize);
+    await adapter.set(getNotebookBodyKey(record.meta.id), html);
+    index.push(record.meta);
+  }
+
+  await adapter.set(STORAGE_INDEX_KEY, index);
+  await removeKey(adapter, STORAGE_KEY);
+  return index;
+}
+
+async function readIndex(adapter) {
+  const rawIndex = await adapter.get(STORAGE_INDEX_KEY);
+  if (rawIndex !== undefined) {
+    return normalizeAndSortIndex(rawIndex);
+  }
+
+  const rawLegacy = await adapter.get(STORAGE_KEY);
+  if (rawLegacy === undefined) {
+    return [];
+  }
+
+  return migrateLegacyNotebooks(adapter, rawLegacy);
 }
 
 /**
- * Returns all notebooks sorted by `updatedAt` descending (tie-break `createdAt` desc).
- * @returns {Promise<Array<{id: string, title: string, html: string, createdAt: number, updatedAt: number}>>}
+ * Returns all notebook metadata entries sorted by `updatedAt` descending (tie-break `createdAt` desc).
+ * @returns {Promise<Array<{id: string, title: string, createdAt: number, updatedAt: number}>>}
  */
 export async function listNotebooks() {
   const adapter = getAdapter();
-  const raw = await adapter.get(STORAGE_KEY);
-  return normalizeAndSortList(raw);
+  return readIndex(adapter);
 }
 
 /**
- * Finds a notebook by ID, or returns `null` if not found.
+ * Finds a notebook by ID and loads its HTML body, or returns `null` if not found.
  * @param {string} id
  * @returns {Promise<{id: string, title: string, html: string, createdAt: number, updatedAt: number} | null>}
  */
 export async function getNotebook(id) {
   const targetId = String(id ?? '');
-  const list = await listNotebooks();
-  return list.find((nb) => nb.id === targetId) || null;
+  const adapter = getAdapter();
+  const list = await readIndex(adapter);
+  const meta = list.find((nb) => nb.id === targetId);
+  if (!meta) return null;
+
+  const rawBody = await adapter.get(getNotebookBodyKey(meta.id));
+  const html = normalizeBody(rawBody, getSanitizer(adapter));
+  return {
+    ...meta,
+    html,
+  };
 }
 
 /**
@@ -133,20 +240,24 @@ export async function getNotebook(id) {
  */
 export async function createNotebook(title = '') {
   const adapter = getAdapter();
-  const current = await listNotebooks();
+  const current = await readIndex(adapter);
   const now = Date.now();
 
-  const notebook = {
+  const meta = {
     id: crypto.randomUUID(),
     title: normalizeTitle(title),
-    html: '',
     createdAt: now,
     updatedAt: now,
   };
 
-  const next = normalizeAndSortList([notebook, ...current]);
-  await adapter.set(STORAGE_KEY, next);
-  return notebook;
+  await adapter.set(getNotebookBodyKey(meta.id), '');
+  const next = normalizeAndSortIndex([meta, ...current]);
+  await adapter.set(STORAGE_INDEX_KEY, next);
+
+  return {
+    ...meta,
+    html: '',
+  };
 }
 
 /**
@@ -159,30 +270,41 @@ export async function createNotebook(title = '') {
 export async function updateNotebook(id, patch) {
   const targetId = String(id ?? '');
   const adapter = getAdapter();
-  const current = await listNotebooks();
+  const current = await readIndex(adapter);
   const index = current.findIndex((nb) => nb.id === targetId);
   if (index === -1) return null;
 
   const existing = current[index];
   const updates = patch && typeof patch === 'object' ? patch : {};
-  const nextTitle = 'title' in updates ? normalizeTitle(updates.title) : existing.title;
-  const nextHtml =
-    'html' in updates
-      ? sanitizeHtml(typeof updates.html === 'string' ? updates.html : '')
-      : existing.html;
+  const sanitize = getSanitizer(adapter);
+  const bodyKey = getNotebookBodyKey(existing.id);
 
-  const updated = {
+  const nextTitle = 'title' in updates ? normalizeTitle(updates.title) : existing.title;
+  let nextHtml;
+
+  if ('html' in updates) {
+    nextHtml = normalizeBody(updates.html, sanitize);
+    await adapter.set(bodyKey, nextHtml);
+  } else {
+    const rawBody = await adapter.get(bodyKey);
+    nextHtml = normalizeBody(rawBody, sanitize);
+  }
+
+  const updatedMeta = {
     id: existing.id,
     title: nextTitle,
-    html: nextHtml,
     createdAt: existing.createdAt,
     updatedAt: Date.now(),
   };
 
-  current[index] = updated;
-  const next = normalizeAndSortList(current);
-  await adapter.set(STORAGE_KEY, next);
-  return updated;
+  current[index] = updatedMeta;
+  const next = normalizeAndSortIndex(current);
+  await adapter.set(STORAGE_INDEX_KEY, next);
+
+  return {
+    ...updatedMeta,
+    html: nextHtml,
+  };
 }
 
 /**
@@ -193,21 +315,22 @@ export async function updateNotebook(id, patch) {
 export async function deleteNotebook(id) {
   const targetId = String(id ?? '');
   const adapter = getAdapter();
-  const current = await listNotebooks();
+  const current = await readIndex(adapter);
   const next = current.filter((nb) => nb.id !== targetId);
 
   if (next.length === current.length) {
     return false;
   }
 
-  await adapter.set(STORAGE_KEY, next);
+  await adapter.set(STORAGE_INDEX_KEY, next);
+  await removeKey(adapter, getNotebookBodyKey(targetId));
   return true;
 }
 
 /**
- * Subscribes to external Chrome `storage.local` updates for Skrudda notebooks.
+ * Subscribes to external Chrome `storage.local` updates for Skrudda notebook metadata.
  * Returns an unsubscribe function (no-op outside Chrome extension contexts).
- * @param {(notebooks: Array<{id: string, title: string, html: string, createdAt: number, updatedAt: number}>) => void} callback
+ * @param {(notebooks: Array<{id: string, title: string, createdAt: number, updatedAt: number}>) => void} callback
  * @returns {() => void}
  */
 export function onNotebooksChanged(callback) {
@@ -220,8 +343,8 @@ export function onNotebooksChanged(callback) {
 
   const listener = (changes, areaName) => {
     if (areaName !== 'local') return;
-    if (!Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY)) return;
-    callback(normalizeAndSortList(changes[STORAGE_KEY]?.newValue));
+    if (!Object.prototype.hasOwnProperty.call(changes, STORAGE_INDEX_KEY)) return;
+    callback(normalizeAndSortIndex(changes[STORAGE_INDEX_KEY]?.newValue));
   };
 
   globalThis.chrome.storage.onChanged.addListener(listener);

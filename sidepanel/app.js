@@ -269,13 +269,19 @@ async function drainSaveQueue() {
       pendingSavePayload = null;
       const updated = await updateNotebook(id, snapshot);
       if (updated) {
-        const idx = notebooks.findIndex((item) => item.id === updated.id);
+        const summary = {
+          id: updated.id,
+          title: updated.title,
+          createdAt: updated.createdAt,
+          updatedAt: updated.updatedAt,
+        };
+        const idx = notebooks.findIndex((item) => item.id === summary.id);
         if (idx >= 0) {
-          notebooks[idx] = updated;
+          notebooks[idx] = summary;
         } else {
-          notebooks.unshift(updated);
+          notebooks.unshift(summary);
         }
-        notebooks.sort((a, b) => b.updatedAt - a.updatedAt);
+        notebooks.sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
       }
     }
   } finally {
@@ -384,8 +390,12 @@ function openDeleteDialog(notebook) {
 }
 
 async function handleCardCopy(id, button) {
-  const notebook = (await getNotebook(id)) || notebooks.find((item) => item.id === id);
-  if (!notebook) return;
+  const notebook = await getNotebook(id);
+  if (!notebook) {
+    notebooks = await listNotebooks();
+    renderOverview();
+    return;
+  }
 
   const html = buildClipboardHtml(notebook.title, notebook.html);
   const plainText = extractPlainText(notebook.title, notebook.html);
