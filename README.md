@@ -12,6 +12,7 @@
   - Yfirstrikun
   - Atriðalisti
   - Áherslulitur (kveikja og slökkva á merkingum)
+  - Afturkalla og endurtaka (Undo / Redo) aftast í tækjastiku
 - **Sjálfvirk vistun**: Breytingar vistast sjálfkrafa í `chrome.storage.local` og samstillast á milli glugga.
 - **Ljóst og dökkt þema**: Aðlagast sjálfkrafa útlitsstillingum stýrikerfisins (`prefers-color-scheme`).
 
@@ -34,6 +35,8 @@
 | Skáletrun | `Ctrl + I` | `Cmd + I` |
 | Yfirstrikun | `Ctrl + Shift + X` | `Cmd + Shift + X` |
 | Áherslulitur | `Ctrl + Shift + H` | `Cmd + Shift + H` |
+| Afturkalla (Undo) | `Ctrl + Z` | `Cmd + Z` |
+| Endurtaka (Redo) | `Ctrl + Y` / `Ctrl + Shift + Z` | `Cmd + Shift + Z` |
 | Fara úr titli í meginmál | `Enter` | `Enter` |
 
 ## Prófanir og táknmyndir

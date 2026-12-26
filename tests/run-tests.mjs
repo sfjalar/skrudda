@@ -14,6 +14,11 @@ import {
   buildClipboardHtml,
   isEditorHtmlEmpty,
 } from '../sidepanel/sanitizer.js';
+import { createHistoryStack } from '../sidepanel/history.js';
+import {
+  extractCleanHtmlFromDataTransfer,
+  extractSingleLineTextFromDataTransfer,
+} from '../sidepanel/editor.js';
 import {
   STORAGE_KEY,
   setStorageAdapter,
@@ -588,5 +593,160 @@ describe('storage.js — CRUD, sorting, sanitization & malformed record handling
     assert.ok(Number.isFinite(recovered.updatedAt), 'invalid updatedAt must recover to finite timestamp');
 
     assert.equal(list[0].id, 'valid-bad-fields', 'newer recovered timestamp should sort ahead of 1500');
+  });
+});
+
+// =============================================================================
+// 6. Unit Tests — sidepanel/history.js
+// =============================================================================
+
+describe('history.js — createHistoryStack', () => {
+  it('supports reset, push deduplication, undo, redo, and branching', () => {
+    const stack = createHistoryStack({ maxEntries: 5 });
+
+    stack.reset({ title: 'T', html: '<p>A</p>', selection: { target: 'body', start: 1, end: 1 } });
+    assert.equal(stack.canUndo(), false);
+    assert.equal(stack.canRedo(), false);
+    assert.equal(stack.size(), 1);
+
+    // Identical title + html updates selection without creating a duplicate step.
+    assert.equal(
+      stack.push({ title: 'T', html: '<p>A</p>', selection: { target: 'body', start: 0, end: 1 } }),
+      false,
+    );
+    assert.equal(stack.size(), 1);
+    assert.deepEqual(stack.current().selection, { target: 'body', start: 0, end: 1 });
+
+    assert.equal(stack.push({ title: 'T', html: '<p>AB</p>', selection: { target: 'body', start: 2, end: 2 } }), true);
+    assert.equal(stack.push({ title: 'T', html: '<h1>AB</h1>', selection: { target: 'body', start: 2, end: 2 } }), true);
+    assert.equal(stack.canUndo(), true);
+    assert.equal(stack.canRedo(), false);
+    assert.equal(stack.size(), 3);
+
+    const undone1 = stack.undo();
+    assert.equal(undone1.html, '<p>AB</p>');
+    assert.equal(stack.canRedo(), true);
+
+    const undone2 = stack.undo();
+    assert.equal(undone2.html, '<p>A</p>');
+    assert.equal(stack.canUndo(), false);
+    assert.equal(stack.undo(), null);
+
+    const redone = stack.redo();
+    assert.equal(redone.html, '<p>AB</p>');
+    assert.equal(stack.canRedo(), true);
+
+    // New edit after undo clears the redo tail.
+    stack.push({ title: 'T', html: '<p>AC</p>', selection: null });
+    assert.equal(stack.canRedo(), false);
+    assert.equal(stack.redo(), null);
+    assert.equal(stack.size(), 3);
+  });
+
+  it('caps history length at maxEntries by dropping oldest entries', () => {
+    const stack = createHistoryStack({ maxEntries: 3 });
+    stack.reset({ title: '', html: '0', selection: null });
+    stack.push({ title: '', html: '1', selection: null });
+    stack.push({ title: '', html: '2', selection: null });
+    stack.push({ title: '', html: '3', selection: null });
+    assert.equal(stack.size(), 3);
+    assert.equal(stack.undo().html, '2');
+    assert.equal(stack.undo().html, '1');
+    assert.equal(stack.undo(), null);
+  });
+});
+
+// =============================================================================
+// 7. Unit Tests — sidepanel/editor.js (drag-and-drop / clipboard sanitization)
+// =============================================================================
+
+describe('editor.js — drag-and-drop / clipboard transfer sanitization', () => {
+  function mockDataTransfer(map = {}) {
+    return {
+      getData(type) {
+        return map[type] ?? '';
+      },
+    };
+  }
+
+  it('strips webpage font-family, font-size, colors, spans, fonts, and links while keeping basic formatting', () => {
+    const dt = mockDataTransfer({
+      'text/html':
+        '<h1 style="font-family:Georgia;font-size:48px;color:#f00">Titill</h1>' +
+        '<h2>Kafli</h2><h3>Undir</h3>' +
+        '<p style="font-size:22pt;background-color:yellow">' +
+        '<span style="font-family:Arial;font-size:10px">Venjulegur </span>' +
+        '<font face="Comic Sans" size="7" color="blue">texti</font> ' +
+        '<a href="https://example.com" style="color:green">tengill</a> ' +
+        '<strong>feitt</strong> <em>skál</em> <s>yfir</s> ' +
+        '<mark style="background:pink">áhersla</mark>' +
+        '</p>' +
+        '<ul><li>Atriði<br>lína 2</li></ul>',
+      'text/plain': 'fallback text',
+    });
+
+    assert.equal(
+      extractCleanHtmlFromDataTransfer(dt),
+      '<h1>Titill</h1>' +
+        '<h2>Kafli</h2><h3>Undir</h3>' +
+        '<p>Venjulegur texti tengill <strong>feitt</strong> <em>skál</em> <s>yfir</s> ' +
+        '<mark class="note-highlight">áhersla</mark></p>' +
+        '<ul><li>Atriði<br>lína 2</li></ul>',
+    );
+  });
+
+  it('falls back to text/plain when text/html is empty or sanitizes to empty', () => {
+    const plainOnly = mockDataTransfer({
+      'text/plain': 'Fyrsta lína\nÖnnur lína\n\nNý málsgrein <1>',
+    });
+    assert.equal(
+      extractCleanHtmlFromDataTransfer(plainOnly),
+      '<p>Fyrsta lína<br>Önnur lína</p><p>Ný málsgrein &lt;1&gt;</p>',
+    );
+
+    const strippedHtml = mockDataTransfer({
+      'text/html': '<meta charset="utf-8"><img src="https://example.com/pic.png">',
+      'text/plain': 'Lína 1\nLína 2',
+    });
+    assert.equal(
+      extractCleanHtmlFromDataTransfer(strippedHtml),
+      'Lína 1<br>Lína 2',
+    );
+  });
+
+  it('returns empty string when both text/html and text/plain are absent', () => {
+    assert.equal(extractCleanHtmlFromDataTransfer(null), '');
+    assert.equal(extractCleanHtmlFromDataTransfer(mockDataTransfer()), '');
+    assert.equal(
+      extractCleanHtmlFromDataTransfer(mockDataTransfer({ 'text/html': '   ', 'text/plain': '' })),
+      '',
+    );
+  });
+
+  it('extractSingleLineTextFromDataTransfer collapses multiline plain text and falls back to HTML text', () => {
+    assert.equal(extractSingleLineTextFromDataTransfer(null), '');
+    assert.equal(
+      extractSingleLineTextFromDataTransfer(mockDataTransfer({ 'text/plain': 'Fyrsta\n\nÖnnur\r\nÞriðja' })),
+      'Fyrsta Önnur Þriðja',
+    );
+    assert.equal(
+      extractSingleLineTextFromDataTransfer(
+        mockDataTransfer({
+          'text/html': '<h2 style="font-size:32px">Titill</h2><p>Lína <strong>2</strong></p>',
+        }),
+      ),
+      'Titill Lína 2',
+    );
+  });
+
+  it('registers drop listeners on both editorEl and titleEl without preventing dragover', () => {
+    const editorSource = readUtf8('sidepanel', 'editor.js');
+    assert.match(editorSource, /addListener\(\s*editorEl\s*,\s*['"]drop['"]/, 'editorEl must register drop listener');
+    assert.match(editorSource, /addListener\(\s*titleEl\s*,\s*['"]drop['"]/, 'titleEl must register drop listener');
+    assert.equal(
+      /['"]dragover['"]/.test(editorSource),
+      false,
+      'editor.js must not intercept dragover so Chrome preserves the live drop caret',
+    );
   });
 });

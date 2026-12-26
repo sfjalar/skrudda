@@ -463,17 +463,39 @@ button {
 .toolbar {
   display: inline-flex;
   align-items: center;
-  gap: var(--gutter-xs);
+  gap: 2px;
   background: var(--surface-container-lowest);
   border-radius: var(--radius-md);
   padding: var(--gutter-xs);
   box-shadow: var(--toolbar-shadow);
 }
 
-.btn-heading {
+.toolbar .toolbar-btn {
+  width: 32px;
+  height: 32px;
+}
+
+.toolbar-btn:disabled {
+  opacity: 0.32;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.toolbar-divider {
+  display: inline-block;
+  width: 1px;
+  height: 18px;
+  background: var(--outline-variant);
+  opacity: 0.7;
+  margin: 0 3px;
+  flex-shrink: 0;
+}
+
+.toolbar .btn-heading {
   width: auto;
-  min-width: 44px;
-  padding: 0 var(--gutter-sm);
+  min-width: 40px;
+  height: 32px;
+  padding: 0 6px;
   gap: 2px;
   font-family: var(--font-body);
   font-size: 13px;
