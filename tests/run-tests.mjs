@@ -468,6 +468,51 @@ describe('sanitizer.js — extractPlainText & isEditorHtmlEmpty', () => {
     assert.equal(isEditorHtmlEmpty('<p>Halló</p>'), false);
     assert.equal(isEditorHtmlEmpty('<mark class="note-highlight">Texti</mark>'), false);
   });
+
+  it('isEditorHtmlEmpty handles nested drop tags, self-closing drop tags, comments, declarations, entities, bare <, and unclosed tags', () => {
+    // Nested drop tags and comments inside dropped subtrees
+    assert.equal(isEditorHtmlEmpty('<script><script>x</script>y</script>'), true);
+    assert.equal(isEditorHtmlEmpty('<script><!-- </script> -->hidden</script>'), true);
+    assert.equal(isEditorHtmlEmpty('<style><style>a{}</style>b{}</style>'), true);
+    assert.equal(isEditorHtmlEmpty('<script><script>x</script>y</script><p>Visible</p>'), false);
+    assert.equal(isEditorHtmlEmpty('<iframe src="x">hidden</iframe>'), true);
+    assert.equal(isEditorHtmlEmpty('<template><p>hidden</p></template>'), true);
+
+    // Self-closing svg and embed vs non-self-closing script
+    assert.equal(isEditorHtmlEmpty('<svg />'), true);
+    assert.equal(isEditorHtmlEmpty('<svg />Visible'), false);
+    assert.equal(isEditorHtmlEmpty('<svg>hidden</svg>'), true);
+    assert.equal(isEditorHtmlEmpty('<svg title="a/b">hidden</svg>'), true);
+    assert.equal(isEditorHtmlEmpty('<svg title="a>b">hidden</svg>'), true);
+    assert.equal(isEditorHtmlEmpty('<embed src="x" />'), true);
+    assert.equal(isEditorHtmlEmpty('<embed src="x" />Visible'), false);
+    assert.equal(isEditorHtmlEmpty('<script />hidden'), true);
+
+    // Comments, declarations, and processing instructions
+    assert.equal(isEditorHtmlEmpty('<!-- comment --><!DOCTYPE html><?xml version="1.0"?>'), true);
+    assert.equal(isEditorHtmlEmpty('<!-- unclosed comment'), true);
+    assert.equal(isEditorHtmlEmpty('<!DOCTYPE unclosed'), true);
+    assert.equal(isEditorHtmlEmpty('<!-- comment -->Text'), false);
+
+    // Entities: invisible vs visible
+    assert.equal(isEditorHtmlEmpty('&nbsp;&#160;&#x200B;&#xFEFF;'), true);
+    assert.equal(isEditorHtmlEmpty('<p>&#x200B;&nbsp;&#160;</p>'), true);
+    assert.equal(isEditorHtmlEmpty('&amp;nbsp;'), false);
+    assert.equal(isEditorHtmlEmpty('&lt;p&gt;'), false);
+    assert.equal(isEditorHtmlEmpty('&#x41;'), false);
+    assert.equal(isEditorHtmlEmpty('&#65;'), false);
+
+    // Bare < and unclosed tags
+    assert.equal(isEditorHtmlEmpty('<'), false);
+    assert.equal(isEditorHtmlEmpty('< '), false);
+    assert.equal(isEditorHtmlEmpty('</>'), false);
+    assert.equal(isEditorHtmlEmpty('<p>1 < 2</p>'), false);
+    assert.equal(isEditorHtmlEmpty('<p><strong>'), true);
+    assert.equal(isEditorHtmlEmpty('<div title="a>b">'), true);
+    assert.equal(isEditorHtmlEmpty('<p><strong>Unclosed'), false);
+    assert.equal(isEditorHtmlEmpty(null), true);
+    assert.equal(isEditorHtmlEmpty(undefined), true);
+  });
 });
 
 // =============================================================================
