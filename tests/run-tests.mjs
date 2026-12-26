@@ -192,6 +192,91 @@ describe('MV3 CSP & HTML/CSS/JS Integrity', () => {
     );
   });
 
+  it('sidepanel/index.html has zero external <link> tags and loads local ./styles.css', () => {
+    const htmlWithoutComments = html.replace(/<!--[\s\S]*?-->/g, '');
+    const linkMatches = Array.from(htmlWithoutComments.matchAll(/<link\b([^>]*)>/gi));
+    assert.ok(linkMatches.length > 0, 'sidepanel/index.html must include a stylesheet <link>');
+
+    let hasLocalStylesheet = false;
+    for (const [, attrs] of linkMatches) {
+      const hrefMatch = attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i);
+      assert.ok(hrefMatch, 'Every <link> tag must have an href attribute');
+
+      const href = hrefMatch[1].trim();
+      assert.ok(
+        !/^https?:\/\//i.test(href) && !href.startsWith('//'),
+        `sidepanel/index.html must not contain external <link> href: ${href}`,
+      );
+      assert.ok(
+        !path.isAbsolute(href) && !/^[a-z]+:/i.test(href),
+        `<link> href must be a relative path: ${href}`,
+      );
+
+      const resolved = path.resolve(resolveProjectFile('sidepanel'), href);
+      assert.ok(fs.existsSync(resolved), `Referenced <link> asset ${href} must exist on disk`);
+      if (href === './styles.css') {
+        hasLocalStylesheet = true;
+      }
+    }
+
+    assert.equal(hasLocalStylesheet, true, 'sidepanel/index.html must link ./styles.css');
+  });
+
+  it('sidepanel/styles.css self-hosts all @font-face WOFF2 files locally', () => {
+    const cleanCss = stripCssComments(stylesCss);
+    const fontFaceBlocks = Array.from(
+      cleanCss.matchAll(/@font-face\s*\{([^}]*)\}/gi),
+      (m) => m[1],
+    );
+
+    assert.ok(fontFaceBlocks.length >= 6, 'styles.css must declare local @font-face rules for all font subsets');
+
+    const families = new Set();
+    const fontUrls = [];
+
+    for (const block of fontFaceBlocks) {
+      const familyMatch = block.match(/font-family\s*:\s*["']?([^;"']+)["']?/i);
+      assert.ok(familyMatch, 'Every @font-face block must declare font-family');
+      families.add(familyMatch[1].trim());
+
+      assert.match(
+        block,
+        /font-display\s*:\s*swap\b/i,
+        'Every @font-face block must declare font-display: swap',
+      );
+
+      const urls = Array.from(
+        block.matchAll(/url\(\s*["']?([^)"']+)["']?\s*\)/gi),
+        (m) => m[1].trim(),
+      );
+      assert.ok(urls.length > 0, 'Every @font-face block must reference a font URL');
+
+      for (const fontUrl of urls) {
+        assert.ok(
+          !/^https?:\/\//i.test(fontUrl) && !fontUrl.startsWith('//'),
+          `@font-face must not reference external font URL: ${fontUrl}`,
+        );
+        assert.match(
+          fontUrl,
+          /^\.\/fonts\/[a-z0-9-]+\.woff2$/i,
+          `@font-face src must point to a relative ./fonts/*.woff2 file, got: ${fontUrl}`,
+        );
+
+        const resolvedFont = path.resolve(resolveProjectFile('sidepanel'), fontUrl);
+        assert.ok(fs.existsSync(resolvedFont), `Bundled font file ${fontUrl} must exist on disk`);
+
+        const header = fs.readFileSync(resolvedFont).subarray(0, 4).toString('ascii');
+        assert.equal(header, 'wOF2', `Bundled font file ${fontUrl} must have a valid WOFF2 header`);
+        fontUrls.push(fontUrl);
+      }
+    }
+
+    assert.ok(families.has('Wix Madefor Display'), 'styles.css must self-host Wix Madefor Display');
+    assert.ok(families.has('Instrument Sans'), 'styles.css must self-host Instrument Sans');
+    assert.ok(families.has('Source Code Pro'), 'styles.css must self-host Source Code Pro');
+    assert.ok(fontUrls.length >= 6, 'All bundled WOFF2 font subsets must be referenced');
+  });
+
   it('every getElementById(...) in sidepanel/app.js exists as an id="..." in sidepanel/index.html', () => {
     const htmlIds = new Set(
       Array.from(html.matchAll(/\bid\s*=\s*["']([^"']+)["']/g), (m) => m[1]),
