@@ -261,6 +261,47 @@ describe('MV3 CSP & HTML/CSS/JS Integrity', () => {
         '.editor-header must NOT define a border-bottom property',
       );
     }
+
+    const noteTitleRules = getCssRuleBodies(stylesCss, '.note-title');
+    assert.ok(noteTitleRules.length > 0, '.note-title rule must exist');
+    for (const body of noteTitleRules) {
+      assert.equal(
+        /\boutline\s*:\s*(?:none|0)\b/i.test(body),
+        false,
+        '.note-title must NOT suppress focus outlines with outline: none',
+      );
+    }
+
+    const editorSurfaceRules = getCssRuleBodies(stylesCss, '.editor-surface');
+    assert.ok(editorSurfaceRules.length > 0, '.editor-surface rule must exist');
+    for (const body of editorSurfaceRules) {
+      assert.equal(
+        /\boutline\s*:\s*(?:none|0)\b/i.test(body),
+        false,
+        '.editor-surface must NOT suppress focus outlines with outline: none',
+      );
+    }
+
+    const editorFocusVisibleRules = getCssRuleBodies(
+      stylesCss,
+      '.note-title:focus-visible,\n.editor-surface:focus-visible',
+    );
+    assert.ok(
+      editorFocusVisibleRules.length > 0,
+      '.note-title:focus-visible, .editor-surface:focus-visible rule must exist',
+    );
+    assert.ok(
+      editorFocusVisibleRules.some((body) => /\boutline\s*:\s*2px\s+solid\s+var\(--primary\)/.test(body)),
+      '.note-title:focus-visible and .editor-surface:focus-visible must define outline: 2px solid var(--primary)',
+    );
+    assert.ok(
+      editorFocusVisibleRules.some((body) => /\boutline-offset\s*:\s*4px\b/.test(body)),
+      '.note-title:focus-visible and .editor-surface:focus-visible must define outline-offset: 4px',
+    );
+    assert.ok(
+      editorFocusVisibleRules.some((body) => /\bborder-radius\s*:\s*var\(--radius-sm\)/.test(body)),
+      '.note-title:focus-visible and .editor-surface:focus-visible must define border-radius: var(--radius-sm)',
+    );
   });
 
   it('all sidepanel/*.js and background/service-worker.js files pass node --check', () => {
