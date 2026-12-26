@@ -1,0 +1,597 @@
+import { formatNotebookCount, formatRelativeTime } from './formatters.js';
+import { buildClipboardHtml, extractPlainText } from './sanitizer.js';
+import {
+  listNotebooks,
+  getNotebook,
+  createNotebook,
+  updateNotebook,
+  deleteNotebook,
+  onNotebooksChanged,
+} from './storage.js';
+import { createIcon } from './icons.js';
+import { createEditorController } from './editor.js';
+
+const AUTOSAVE_DELAY_MS = 350;
+const COPY_FEEDBACK_MS = 1500;
+const OVERVIEW_REFRESH_MS = 60_000;
+const DEFAULT_TITLE = 'Án titils';
+
+const viewOverview = document.getElementById('view-overview');
+const viewEditor = document.getElementById('view-editor');
+
+const notebookCountEl = document.getElementById('notebook-count');
+const notebookListEl = document.getElementById('notebook-list');
+const emptyStateEl = document.getElementById('empty-state');
+const openNewModalBtn = document.getElementById('open-new-modal');
+
+const btnBack = document.getElementById('btn-back');
+const saveStatusEl = document.getElementById('save-status');
+const btnCopyAll = document.getElementById('btn-copy-all');
+const btnDeleteNote = document.getElementById('btn-delete-note');
+
+const toolbarButtons = Array.from(document.querySelectorAll('[data-command]'));
+const headingMenuEl = document.getElementById('heading-menu');
+const noteTitleEl = document.getElementById('note-title');
+const noteEditorEl = document.getElementById('note-editor');
+
+const newNotebookModal = document.getElementById('new-notebook-modal');
+const closeNewModalBtn = document.getElementById('close-new-modal');
+const newNotebookForm = document.getElementById('new-notebook-form');
+const notebookTitleInput = document.getElementById('notebook-title-input');
+const cancelNewModalBtn = document.getElementById('cancel-new-modal');
+
+const deleteConfirmModal = document.getElementById('delete-confirm-modal');
+const deleteModalBody = document.getElementById('delete-modal-body');
+const cancelDeleteModalBtn = document.getElementById('cancel-delete-modal');
+const confirmDeleteBtn = document.getElementById('confirm-delete-btn');
+
+let notebooks = [];
+let currentNotebookId = null;
+let saveTimer = null;
+let isDirty = false;
+let statusResetTimer = null;
+let isCopyToastActive = false;
+let pendingDeleteId = null;
+let overviewRefreshTimer = null;
+let pendingSavePayload = null;
+let isProcessingSaves = false;
+let activeDrainPromise = null;
+
+const cardCopyTimers = new WeakMap();
+
+const editorController = createEditorController({
+  titleEl: noteTitleEl,
+  editorEl: noteEditorEl,
+  toolbarButtons,
+  headingMenuEl,
+  onChange: () => {
+    scheduleSave();
+  },
+});
+
+function setButtonIcon(button, iconName, size = 20) {
+  if (!button) return;
+  button.replaceChildren(createIcon(iconName, size));
+}
+
+function getHeaderIconSize(button) {
+  const svg = button?.querySelector('svg');
+  const widthAttr = svg?.getAttribute('width');
+  const parsed = Number.parseInt(widthAttr || '', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 20;
+}
+
+async function copyRichContent({ html, plainText }) {
+  if (
+    typeof ClipboardItem === 'function' &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.write === 'function'
+  ) {
+    try {
+      const item = new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob([plainText], { type: 'text/plain' }),
+      });
+      await navigator.clipboard.write([item]);
+      return true;
+    } catch {
+      // Fall through to execCommand('copy') with copy event payload.
+    }
+  }
+
+  let handledRichCopy = false;
+  const onCopy = (e) => {
+    if (!e.clipboardData) return;
+    e.preventDefault();
+    e.clipboardData.setData('text/html', html);
+    e.clipboardData.setData('text/plain', plainText);
+    handledRichCopy = true;
+  };
+
+  document.addEventListener('copy', onCopy, true);
+  try {
+    if (document.execCommand('copy') && handledRichCopy) {
+      return true;
+    }
+  } catch {
+    // Fall through to plain-text fallbacks.
+  } finally {
+    document.removeEventListener('copy', onCopy, true);
+  }
+
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(plainText);
+      return true;
+    } catch {
+      // Fall through to textarea fallback.
+    }
+  }
+
+  const textarea = document.createElement('textarea');
+  textarea.value = plainText;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+
+  const active = document.activeElement;
+  textarea.focus();
+  textarea.select();
+
+  let copied = false;
+  try {
+    copied = document.execCommand('copy');
+  } catch {
+    copied = false;
+  } finally {
+    textarea.remove();
+    if (active && typeof active.focus === 'function') {
+      active.focus();
+    }
+  }
+  return copied;
+}
+
+function createNotebookCard(notebook) {
+  const displayTitle = notebook.title || DEFAULT_TITLE;
+
+  const article = document.createElement('article');
+  article.className = 'notebook-card';
+  article.setAttribute('role', 'listitem');
+  article.dataset.id = notebook.id;
+
+  const mainBtn = document.createElement('button');
+  mainBtn.type = 'button';
+  mainBtn.className = 'notebook-card-main';
+
+  const titleEl = document.createElement('h2');
+  titleEl.className = 'notebook-card-title';
+  titleEl.textContent = displayTitle;
+
+  const timeEl = document.createElement('p');
+  timeEl.className = 'notebook-card-time';
+  timeEl.textContent = formatRelativeTime(notebook.updatedAt);
+
+  mainBtn.append(titleEl, timeEl);
+
+  const actionsDiv = document.createElement('div');
+  actionsDiv.className = 'notebook-card-actions';
+
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'btn-icon';
+  copyBtn.dataset.action = 'copy';
+  copyBtn.setAttribute('aria-label', `Afrita ${displayTitle}`);
+  copyBtn.title = 'Afrita';
+  copyBtn.appendChild(createIcon('content_copy', 20));
+
+  const deleteBtn = document.createElement('button');
+  deleteBtn.type = 'button';
+  deleteBtn.className = 'btn-icon btn-icon-danger';
+  deleteBtn.dataset.action = 'delete';
+  deleteBtn.setAttribute('aria-label', `Eyða ${displayTitle}`);
+  deleteBtn.title = 'Eyða';
+  deleteBtn.appendChild(createIcon('delete', 20));
+
+  actionsDiv.append(copyBtn, deleteBtn);
+  article.append(mainBtn, actionsDiv);
+  return article;
+}
+
+function renderOverview() {
+  notebookCountEl.textContent = formatNotebookCount(notebooks.length);
+  emptyStateEl.hidden = notebooks.length > 0;
+  notebookListEl.hidden = notebooks.length === 0;
+
+  const fragment = document.createDocumentFragment();
+  for (const notebook of notebooks) {
+    fragment.appendChild(createNotebookCard(notebook));
+  }
+  notebookListEl.replaceChildren(fragment);
+}
+
+function refreshOverviewTimestamps() {
+  if (viewOverview.hidden) return;
+  const byId = new Map(notebooks.map((nb) => [nb.id, nb]));
+  const cards = notebookListEl.querySelectorAll('.notebook-card');
+  for (const card of cards) {
+    const nb = byId.get(card.dataset.id);
+    if (!nb) continue;
+    const timeEl = card.querySelector('.notebook-card-time');
+    if (timeEl) {
+      timeEl.textContent = formatRelativeTime(nb.updatedAt);
+    }
+  }
+}
+
+function startOverviewRefreshTimer() {
+  stopOverviewRefreshTimer();
+  overviewRefreshTimer = setInterval(() => {
+    refreshOverviewTimestamps();
+  }, OVERVIEW_REFRESH_MS);
+}
+
+function stopOverviewRefreshTimer() {
+  if (overviewRefreshTimer !== null) {
+    clearInterval(overviewRefreshTimer);
+    overviewRefreshTimer = null;
+  }
+}
+
+function updateSaveStatusDisplay() {
+  if (isCopyToastActive) return;
+  saveStatusEl.textContent = isDirty || isProcessingSaves || pendingSavePayload ? 'Vistar...' : 'Vistað';
+}
+
+function scheduleSave() {
+  if (!currentNotebookId) return;
+  isDirty = true;
+  updateSaveStatusDisplay();
+
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+  }
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    void flushSave();
+  }, AUTOSAVE_DELAY_MS);
+}
+
+async function drainSaveQueue() {
+  if (isProcessingSaves) return;
+  isProcessingSaves = true;
+  try {
+    while (pendingSavePayload) {
+      const { id, snapshot } = pendingSavePayload;
+      pendingSavePayload = null;
+      const updated = await updateNotebook(id, snapshot);
+      if (updated) {
+        const idx = notebooks.findIndex((item) => item.id === updated.id);
+        if (idx >= 0) {
+          notebooks[idx] = updated;
+        } else {
+          notebooks.unshift(updated);
+        }
+        notebooks.sort((a, b) => b.updatedAt - a.updatedAt);
+      }
+    }
+  } finally {
+    isProcessingSaves = false;
+    activeDrainPromise = null;
+    updateSaveStatusDisplay();
+  }
+}
+
+async function flushSave() {
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+
+  if (isDirty && currentNotebookId) {
+    const snapshot = editorController.getSnapshot();
+    pendingSavePayload = { id: currentNotebookId, snapshot };
+    isDirty = false;
+  }
+
+  if (isProcessingSaves && activeDrainPromise) {
+    await activeDrainPromise;
+  }
+
+  if (pendingSavePayload) {
+    activeDrainPromise = drainSaveQueue();
+    await activeDrainPromise;
+  }
+}
+
+function resetEditorCopyFeedback() {
+  if (statusResetTimer !== null) {
+    clearTimeout(statusResetTimer);
+    statusResetTimer = null;
+  }
+  isCopyToastActive = false;
+  setButtonIcon(btnCopyAll, 'content_copy', getHeaderIconSize(btnCopyAll));
+}
+
+async function openEditor(id, { focus = null } = {}) {
+  const notebook = await getNotebook(id);
+  if (!notebook) {
+    notebooks = await listNotebooks();
+    renderOverview();
+    return;
+  }
+
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  resetEditorCopyFeedback();
+
+  currentNotebookId = notebook.id;
+  isDirty = false;
+  saveStatusEl.textContent = 'Vistað';
+
+  viewOverview.hidden = true;
+  viewEditor.hidden = false;
+  stopOverviewRefreshTimer();
+
+  editorController.load(notebook);
+
+  const editorMain = viewEditor.querySelector('.editor-main');
+  if (editorMain) {
+    editorMain.scrollTop = 0;
+  }
+  window.scrollTo(0, 0);
+
+  if (focus === 'title') {
+    editorController.focusTitle();
+  } else if (focus === 'body') {
+    editorController.focusBody();
+  }
+}
+
+async function showOverview() {
+  editorController.closeMenus();
+  await flushSave();
+  resetEditorCopyFeedback();
+
+  currentNotebookId = null;
+  isDirty = false;
+
+  notebooks = await listNotebooks();
+  renderOverview();
+
+  viewEditor.hidden = true;
+  viewOverview.hidden = false;
+  startOverviewRefreshTimer();
+}
+
+function openNewNotebookDialog() {
+  notebookTitleInput.value = '';
+  newNotebookModal.showModal();
+  notebookTitleInput.focus();
+}
+
+function openDeleteDialog(notebook) {
+  if (!notebook) return;
+  pendingDeleteId = notebook.id;
+  const displayTitle = notebook.title || DEFAULT_TITLE;
+  deleteModalBody.textContent = `Ertu viss um að þú viljir eyða „${displayTitle}“? Þessu er ekki hægt að afturkalla.`;
+  deleteConfirmModal.showModal();
+}
+
+async function handleCardCopy(id, button) {
+  const notebook = (await getNotebook(id)) || notebooks.find((item) => item.id === id);
+  if (!notebook) return;
+
+  const html = buildClipboardHtml(notebook.title, notebook.html);
+  const plainText = extractPlainText(notebook.title, notebook.html);
+  const copied = await copyRichContent({ html, plainText });
+  if (!copied) return;
+
+  const displayTitle = notebook.title || DEFAULT_TITLE;
+  const existingTimer = cardCopyTimers.get(button);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+  }
+
+  setButtonIcon(button, 'check', 20);
+  button.title = 'Afritað!';
+  button.setAttribute('aria-label', `Afritað: ${displayTitle}`);
+
+  const timer = setTimeout(() => {
+    cardCopyTimers.delete(button);
+    if (!button.isConnected) return;
+    setButtonIcon(button, 'content_copy', 20);
+    button.title = 'Afrita';
+    button.setAttribute('aria-label', `Afrita ${displayTitle}`);
+  }, COPY_FEEDBACK_MS);
+
+  cardCopyTimers.set(button, timer);
+}
+
+async function handleEditorCopy() {
+  if (!currentNotebookId) return;
+  const snapshot = editorController.getSnapshot();
+  const html = buildClipboardHtml(snapshot.title, snapshot.html);
+  const plainText = extractPlainText(snapshot.title, snapshot.html);
+  const copied = await copyRichContent({ html, plainText });
+  if (!copied) return;
+
+  const iconSize = getHeaderIconSize(btnCopyAll);
+  if (statusResetTimer !== null) {
+    clearTimeout(statusResetTimer);
+  }
+
+  isCopyToastActive = true;
+  setButtonIcon(btnCopyAll, 'check', iconSize);
+  saveStatusEl.textContent = 'Afritað!';
+
+  statusResetTimer = setTimeout(() => {
+    statusResetTimer = null;
+    isCopyToastActive = false;
+    setButtonIcon(btnCopyAll, 'content_copy', iconSize);
+    updateSaveStatusDisplay();
+  }, COPY_FEEDBACK_MS);
+}
+
+function bindEvents() {
+  // Overview list delegation
+  notebookListEl.addEventListener('click', async (e) => {
+    const actionBtn = e.target.closest('button[data-action]');
+    if (actionBtn) {
+      const card = actionBtn.closest('.notebook-card');
+      const id = card?.dataset.id;
+      if (!id) return;
+
+      if (actionBtn.dataset.action === 'copy') {
+        await handleCardCopy(id, actionBtn);
+      } else if (actionBtn.dataset.action === 'delete') {
+        const nb = notebooks.find((item) => item.id === id) || (await getNotebook(id));
+        openDeleteDialog(nb);
+      }
+      return;
+    }
+
+    const mainBtn = e.target.closest('.notebook-card-main');
+    if (mainBtn) {
+      const card = mainBtn.closest('.notebook-card');
+      const id = card?.dataset.id;
+      if (id) {
+        await openEditor(id);
+      }
+    }
+  });
+
+  // New notebook modal
+  openNewModalBtn.addEventListener('click', () => {
+    openNewNotebookDialog();
+  });
+
+  closeNewModalBtn.addEventListener('click', () => {
+    newNotebookModal.close();
+  });
+
+  cancelNewModalBtn.addEventListener('click', () => {
+    newNotebookModal.close();
+  });
+
+  newNotebookModal.addEventListener('click', (e) => {
+    if (e.target === newNotebookModal) {
+      newNotebookModal.close();
+    }
+  });
+
+  newNotebookForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const trimmedTitle = notebookTitleInput.value.trim();
+    newNotebookModal.close();
+
+    const created = await createNotebook(trimmedTitle);
+    notebooks = await listNotebooks();
+    await openEditor(created.id, { focus: trimmedTitle ? 'body' : 'title' });
+  });
+
+  // Editor header actions
+  btnBack.addEventListener('click', async () => {
+    await showOverview();
+  });
+
+  btnCopyAll.addEventListener('click', async () => {
+    await handleEditorCopy();
+  });
+
+  btnDeleteNote.addEventListener('click', () => {
+    if (!currentNotebookId) return;
+    const snap = editorController.getSnapshot();
+    openDeleteDialog({
+      id: currentNotebookId,
+      title: snap.title,
+    });
+  });
+
+  // Delete confirmation modal
+  cancelDeleteModalBtn.addEventListener('click', () => {
+    pendingDeleteId = null;
+    deleteConfirmModal.close();
+  });
+
+  deleteConfirmModal.addEventListener('close', () => {
+    pendingDeleteId = null;
+  });
+
+  deleteConfirmModal.addEventListener('click', (e) => {
+    if (e.target === deleteConfirmModal) {
+      pendingDeleteId = null;
+      deleteConfirmModal.close();
+    }
+  });
+
+  confirmDeleteBtn.addEventListener('click', async () => {
+    const idToDelete = pendingDeleteId;
+    pendingDeleteId = null;
+    deleteConfirmModal.close();
+
+    if (!idToDelete) return;
+
+    const deletingCurrent = currentNotebookId === idToDelete;
+    if (deletingCurrent) {
+      if (saveTimer !== null) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      isDirty = false;
+      if (pendingSavePayload?.id === idToDelete) {
+        pendingSavePayload = null;
+      }
+      if (isProcessingSaves && activeDrainPromise) {
+        await activeDrainPromise;
+      }
+      resetEditorCopyFeedback();
+      currentNotebookId = null;
+    }
+
+    await deleteNotebook(idToDelete);
+    notebooks = await listNotebooks();
+    renderOverview();
+
+    if (deletingCurrent) {
+      viewEditor.hidden = true;
+      viewOverview.hidden = false;
+      startOverviewRefreshTimer();
+    }
+  });
+
+  // Autosave flush on hide / unload
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      void flushSave();
+    }
+  });
+
+  window.addEventListener('pagehide', () => {
+    void flushSave();
+  });
+
+  // Cross-window storage sync
+  onNotebooksChanged((updatedNotebooks) => {
+    notebooks = updatedNotebooks;
+    if (!viewOverview.hidden) {
+      renderOverview();
+    }
+  });
+}
+
+async function init() {
+  bindEvents();
+  notebooks = await listNotebooks();
+  renderOverview();
+  viewEditor.hidden = true;
+  viewOverview.hidden = false;
+  startOverviewRefreshTimer();
+}
+
+void init();
