@@ -148,6 +148,49 @@ describe('MV3 Manifest & Filesystem Audit', () => {
       assert.equal(height, size, `${declaredIcon} IHDR height must be ${size} (got ${height})`);
     }
   });
+
+  it('manifest.json defines a strict self-only content_security_policy.extension_pages', () => {
+    const parsedManifest = manifest || JSON.parse(readUtf8('manifest.json'));
+    const csp = parsedManifest.content_security_policy?.extension_pages;
+    assert.equal(
+      typeof csp,
+      'string',
+      'manifest.json must define content_security_policy.extension_pages',
+    );
+    assert.equal(
+      /(?:https?:\/\/|unsafe-inline|unsafe-eval|\*)/i.test(csp),
+      false,
+      `extension_pages CSP must not allow remote origins, wildcards, or unsafe directives: ${csp}`,
+    );
+
+    const directives = new Map();
+    for (const part of csp.split(';')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const [name, ...values] = trimmed.split(/\s+/);
+      directives.set(name.toLowerCase(), values.join(' '));
+    }
+
+    const expectedDirectives = {
+      'default-src': "'self'",
+      'script-src': "'self'",
+      'style-src': "'self'",
+      'font-src': "'self'",
+      'img-src': "'self'",
+      'connect-src': "'none'",
+      'object-src': "'none'",
+      'base-uri': "'none'",
+      'form-action': "'none'",
+    };
+
+    for (const [directive, expectedValue] of Object.entries(expectedDirectives)) {
+      assert.equal(
+        directives.get(directive),
+        expectedValue,
+        `extension_pages CSP must set ${directive} to ${expectedValue}`,
+      );
+    }
+  });
 });
 
 // =============================================================================
@@ -189,6 +232,48 @@ describe('MV3 CSP & HTML/CSS/JS Integrity', () => {
       inlineEventMatch,
       null,
       `MV3 forbids inline event attributes, found: ${inlineEventMatch?.[0]}`,
+    );
+  });
+
+  it('sidepanel/index.html loads no external stylesheet or preconnect URLs', () => {
+    const htmlWithoutComments = html.replace(/<!--[\s\S]*?-->/g, '');
+    const linkMatches = Array.from(htmlWithoutComments.matchAll(/<link\b([^>]*)>/gi));
+    assert.ok(linkMatches.length > 0, 'sidepanel/index.html must include local stylesheet <link> tag');
+
+    let localStylesheetCount = 0;
+    for (const [, attrs] of linkMatches) {
+      const relMatch = attrs.match(/\brel\s*=\s*["']([^"']+)["']/i);
+      const hrefMatch = attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i);
+      const rel = relMatch ? relMatch[1].trim().toLowerCase() : '';
+      const href = hrefMatch ? hrefMatch[1].trim() : '';
+
+      assert.equal(
+        /\b(?:preconnect|dns-prefetch)\b/.test(rel),
+        false,
+        `sidepanel/index.html must not contain external preconnect/dns-prefetch links: <link ${attrs}>`,
+      );
+
+      if (href) {
+        assert.equal(
+          /^(?:https?:)?\/\//i.test(href) || /^[a-z][a-z0-9+.-]*:/i.test(href),
+          false,
+          `sidepanel/index.html must not reference remote or scheme-qualified <link> href: ${href}`,
+        );
+      }
+
+      if (/\bstylesheet\b/.test(rel)) {
+        assert.ok(href, 'Every stylesheet <link> must have an href attribute');
+        const resolvedCss = path.resolve(resolveProjectFile('sidepanel'), href);
+        assert.ok(fs.existsSync(resolvedCss), `Referenced stylesheet ${href} must exist on disk`);
+        localStylesheetCount += 1;
+      }
+    }
+
+    assert.ok(localStylesheetCount > 0, 'sidepanel/index.html must reference at least one local stylesheet');
+    assert.equal(
+      /\b(?:href|src)\s*=\s*["']\s*(?:https?:)?\/\//i.test(htmlWithoutComments),
+      false,
+      'sidepanel/index.html must not contain any http://, https://, or protocol-relative href/src URLs',
     );
   });
 
