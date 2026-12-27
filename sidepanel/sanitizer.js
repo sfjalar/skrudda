@@ -75,11 +75,39 @@ function decodeHtmlEntities(input) {
   });
 }
 
+const ESCAPE_HTML_RE = /[&<>]/g;
+const VISIBLE_CHAR_RE = /[^\u200B\uFEFF\u00A0\s]/;
+
+function escapeHtmlChar(ch) {
+  return ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : '&gt;';
+}
+
 function escapeHtmlText(text) {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+  if (
+    text.indexOf('&') === -1 &&
+    text.indexOf('<') === -1 &&
+    text.indexOf('>') === -1
+  ) {
+    return text;
+  }
+  return text.replace(ESCAPE_HTML_RE, escapeHtmlChar);
+}
+
+function sanitizeTextSlice(slice) {
+  if (slice.indexOf('&') === -1) {
+    if (slice.indexOf('<') === -1 && slice.indexOf('>') === -1) {
+      return slice;
+    }
+    return slice.replace(ESCAPE_HTML_RE, escapeHtmlChar);
+  }
+  return escapeHtmlText(decodeHtmlEntities(slice));
+}
+
+function hasVisibleText(slice) {
+  if (slice.indexOf('&') === -1) {
+    return VISIBLE_CHAR_RE.test(slice);
+  }
+  return VISIBLE_CHAR_RE.test(decodeHtmlEntities(slice));
 }
 
 function isTagNameStart(ch) {
@@ -111,7 +139,8 @@ function isTagDelimiter(ch) {
 
 /**
  * Scans forward from after tag name to its closing `>`, respecting quoted attributes.
- * Returns { endIndex, selfClosing }.
+ * Returns a positive integer (i + 1) for normal tags, a negative integer (-(i + 1))
+ * for self-closing tags, or input.length if no closing `>` is found.
  */
 function findTagEnd(input, startIndex) {
   let i = startIndex;
@@ -127,14 +156,14 @@ function findTagEnd(input, startIndex) {
     } else if (ch === '"' || ch === "'") {
       quote = ch;
     } else if (ch === '>') {
-      return { endIndex: i + 1, selfClosing: lastNonWs === '/' };
+      return lastNonWs === '/' ? -(i + 1) : i + 1;
     } else if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r' && ch !== '\f') {
       lastNonWs = ch;
     }
     i += 1;
   }
 
-  return { endIndex: input.length, selfClosing: false };
+  return input.length;
 }
 
 function normalizeTagName(rawTag) {
@@ -207,13 +236,13 @@ export function sanitizeHtml(rawHtml) {
     const lt = rawHtml.indexOf('<', i);
     if (lt === -1) {
       if (dropTag === null) {
-        output += escapeHtmlText(decodeHtmlEntities(rawHtml.slice(i)));
+        output += sanitizeTextSlice(rawHtml.slice(i));
       }
       break;
     }
 
     if (dropTag === null && lt > i) {
-      output += escapeHtmlText(decodeHtmlEntities(rawHtml.slice(i, lt)));
+      output += sanitizeTextSlice(rawHtml.slice(i, lt));
     }
 
     // Handle active dropped-element mode (ignore content and track nested tags of same name).
@@ -233,7 +262,9 @@ export function sanitizeHtml(rawHtml) {
       const tagName = rawHtml.slice(nameStart, nameEnd).toLowerCase();
 
       if (tagName === dropTag && isTagDelimiter(rawHtml[nameEnd])) {
-        const { endIndex, selfClosing } = findTagEnd(rawHtml, nameEnd);
+        const rawEnd = findTagEnd(rawHtml, nameEnd);
+        const selfClosing = rawEnd < 0;
+        const endIndex = selfClosing ? -rawEnd : rawEnd;
         if (isClosing) {
           dropDepth -= 1;
           if (dropDepth <= 0) {
@@ -281,7 +312,9 @@ export function sanitizeHtml(rawHtml) {
     }
 
     const rawTagName = rawHtml.slice(nameStart, nameEnd).toLowerCase();
-    const { endIndex, selfClosing } = findTagEnd(rawHtml, nameEnd);
+    const rawEnd = findTagEnd(rawHtml, nameEnd);
+    const selfClosing = rawEnd < 0;
+    const endIndex = selfClosing ? -rawEnd : rawEnd;
     i = endIndex;
 
     if (DROP_TAGS.has(rawTagName)) {
@@ -399,14 +432,109 @@ export function extractPlainText(title, html) {
 
 /**
  * Returns true if the editor HTML contains no visible text content.
+ * Streams rawHtml directly with early exit on the first visible character.
  * @param {string} html
  * @returns {boolean}
  */
 export function isEditorHtmlEmpty(html) {
-  const safe = sanitizeHtml(html);
-  if (!safe) return true;
+  if (typeof html !== 'string' || html.length === 0) {
+    return true;
+  }
 
-  const text = decodeHtmlEntities(safe.replace(/<[^>]*>/g, ''));
-  const cleaned = text.replace(/[\u200B\uFEFF\u00A0\s]/g, '');
-  return cleaned.length === 0;
+  const len = html.length;
+  let i = 0;
+  let dropTag = null;
+  let dropDepth = 0;
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      if (dropTag === null && hasVisibleText(html.slice(i))) {
+        return false;
+      }
+      return true;
+    }
+
+    if (dropTag === null && lt > i) {
+      if (hasVisibleText(html.slice(i, lt))) {
+        return false;
+      }
+    }
+
+    if (dropTag !== null) {
+      if (html.startsWith('<!--', lt)) {
+        const commentEnd = html.indexOf('-->', lt + 4);
+        i = commentEnd === -1 ? len : commentEnd + 3;
+        continue;
+      }
+
+      const isClosing = html[lt + 1] === '/';
+      const nameStart = isClosing ? lt + 2 : lt + 1;
+      let nameEnd = nameStart;
+      while (nameEnd < len && isTagNameChar(html[nameEnd])) {
+        nameEnd += 1;
+      }
+      const tagName = html.slice(nameStart, nameEnd).toLowerCase();
+
+      if (tagName === dropTag && isTagDelimiter(html[nameEnd])) {
+        const rawEnd = findTagEnd(html, nameEnd);
+        const selfClosing = rawEnd < 0;
+        const endIndex = selfClosing ? -rawEnd : rawEnd;
+        if (isClosing) {
+          dropDepth -= 1;
+          if (dropDepth <= 0) {
+            dropTag = null;
+            dropDepth = 0;
+          }
+        } else if (!selfClosing || !SELF_CLOSING_DROP_TAGS.has(tagName)) {
+          dropDepth += 1;
+        }
+        i = endIndex;
+        continue;
+      }
+
+      i = lt + 1;
+      continue;
+    }
+
+    if (html.startsWith('<!--', lt)) {
+      const commentEnd = html.indexOf('-->', lt + 4);
+      i = commentEnd === -1 ? len : commentEnd + 3;
+      continue;
+    }
+
+    const nextChar = html[lt + 1];
+    if (nextChar === '!' || nextChar === '?') {
+      const gt = html.indexOf('>', lt + 2);
+      i = gt === -1 ? len : gt + 1;
+      continue;
+    }
+
+    const isClosing = nextChar === '/';
+    const nameStart = isClosing ? lt + 2 : lt + 1;
+
+    if (!isTagNameStart(html[nameStart] || '')) {
+      return false;
+    }
+
+    let nameEnd = nameStart;
+    while (nameEnd < len && isTagNameChar(html[nameEnd])) {
+      nameEnd += 1;
+    }
+
+    const rawTagName = html.slice(nameStart, nameEnd).toLowerCase();
+    const rawEnd = findTagEnd(html, nameEnd);
+    const selfClosing = rawEnd < 0;
+    const endIndex = selfClosing ? -rawEnd : rawEnd;
+    i = endIndex;
+
+    if (DROP_TAGS.has(rawTagName)) {
+      if (!isClosing && !(selfClosing && SELF_CLOSING_DROP_TAGS.has(rawTagName))) {
+        dropTag = rawTagName;
+        dropDepth = 1;
+      }
+    }
+  }
+
+  return true;
 }
