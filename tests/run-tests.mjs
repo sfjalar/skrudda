@@ -21,12 +21,16 @@ import {
 } from '../sidepanel/editor.js';
 import {
   STORAGE_KEY,
+  STORAGE_INDEX_KEY,
+  STORAGE_BODY_KEY_PREFIX,
+  getNotebookBodyKey,
   setStorageAdapter,
   listNotebooks,
   getNotebook,
   createNotebook,
   updateNotebook,
   deleteNotebook,
+  onNotebooksChanged,
 } from '../sidepanel/storage.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -515,17 +519,26 @@ describe('sanitizer.js — extractPlainText & isEditorHtmlEmpty', () => {
 // 5. Unit Tests — sidepanel/storage.js
 // =============================================================================
 
-describe('storage.js — CRUD, sorting, sanitization & malformed record handling', () => {
+describe('storage.js — v2 index/body CRUD, migration, sanitization & sync', () => {
   let backingStore;
+  let setLog;
+  let removeLog;
 
   beforeEach(() => {
     backingStore = new Map();
+    setLog = [];
+    removeLog = [];
     setStorageAdapter({
       async get(key) {
         return backingStore.get(key);
       },
       async set(key, value) {
+        setLog.push(key);
         backingStore.set(key, structuredClone(value));
+      },
+      async remove(key) {
+        removeLog.push(key);
+        backingStore.delete(key);
       },
     });
   });
@@ -534,22 +547,34 @@ describe('storage.js — CRUD, sorting, sanitization & malformed record handling
     setStorageAdapter(null);
   });
 
-  it('creates, retrieves, lists (sorted by updatedAt desc), updates, and deletes notebooks', async () => {
+  it('creates, retrieves, lists (sorted by updatedAt desc), updates, and deletes notebooks in v2 layout', async () => {
+    setLog = [];
     const first = await createNotebook('  Fyrsta\nbók  ');
     assert.equal(first.title, 'Fyrsta bók');
     assert.equal(first.html, '');
     assert.equal(typeof first.id, 'string');
     assert.ok(first.id.length > 0);
+    assert.deepEqual(
+      setLog,
+      [getNotebookBodyKey(first.id), STORAGE_INDEX_KEY],
+      'createNotebook must write body key before updating v2 index',
+    );
+    assert.equal(backingStore.get(getNotebookBodyKey(first.id)), '');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(backingStore.get(STORAGE_INDEX_KEY)[0], 'html'),
+      false,
+      'v2 metadata index entries must not store html bodies',
+    );
 
     const second = await createNotebook('Önnur bók');
 
-    // Set deterministic timestamps in backing store to verify updatedAt desc sorting
-    const seeded = backingStore.get(STORAGE_KEY).map((nb) =>
+    // Set deterministic timestamps in v2 index to verify updatedAt desc sorting
+    const seeded = backingStore.get(STORAGE_INDEX_KEY).map((nb) =>
       nb.id === first.id
         ? { ...nb, createdAt: 1000, updatedAt: 1000 }
         : { ...nb, createdAt: 2000, updatedAt: 2000 },
     );
-    backingStore.set(STORAGE_KEY, seeded);
+    backingStore.set(STORAGE_INDEX_KEY, seeded);
 
     let list = await listNotebooks();
     assert.deepEqual(
@@ -560,8 +585,10 @@ describe('storage.js — CRUD, sorting, sanitization & malformed record handling
 
     const fetched = await getNotebook(first.id);
     assert.equal(fetched?.title, 'Fyrsta bók');
+    assert.equal(fetched?.html, '');
     assert.equal(await getNotebook('non-existent-id'), null);
 
+    setLog = [];
     const updated = await updateNotebook(first.id, {
       title: 'Uppfærð bók',
       html: '<p>Góðan dag</p><script>alert(1)</script>',
@@ -571,6 +598,19 @@ describe('storage.js — CRUD, sorting, sanitization & malformed record handling
     assert.equal(updated.html, '<p>Góðan dag</p>');
     assert.equal(updated.createdAt, 1000, 'createdAt must be preserved on update');
     assert.ok(updated.updatedAt >= 2000, 'updatedAt must refresh on update');
+    assert.deepEqual(
+      setLog,
+      [getNotebookBodyKey(first.id), STORAGE_INDEX_KEY],
+      'updateNotebook must write body key before updating v2 index',
+    );
+    assert.equal(backingStore.get(getNotebookBodyKey(first.id)), '<p>Góðan dag</p>');
+
+    // Title-only update must not rewrite body key and must preserve existing body
+    setLog = [];
+    const renamed = await updateNotebook(first.id, { title: 'Endurnefnd bók' });
+    assert.equal(renamed?.title, 'Endurnefnd bók');
+    assert.equal(renamed?.html, '<p>Góðan dag</p>');
+    assert.deepEqual(setLog, [STORAGE_INDEX_KEY], 'title-only update must only write index key');
 
     list = await listNotebooks();
     assert.equal(list[0].id, first.id, 'updated notebook should move to top of list');
@@ -581,7 +621,10 @@ describe('storage.js — CRUD, sorting, sanitization & malformed record handling
       'updateNotebook must return null for missing id',
     );
 
+    removeLog = [];
     assert.equal(await deleteNotebook(second.id), true, 'deleteNotebook must return true for existing id');
+    assert.deepEqual(removeLog, [getNotebookBodyKey(second.id)]);
+    assert.equal(backingStore.has(getNotebookBodyKey(second.id)), false);
     assert.equal(await deleteNotebook(second.id), false, 'deleteNotebook must return false when already deleted');
     assert.equal(await getNotebook(second.id), null);
 
@@ -589,11 +632,108 @@ describe('storage.js — CRUD, sorting, sanitization & malformed record handling
     assert.deepEqual(list.map((nb) => nb.id), [first.id]);
   });
 
-  it('gracefully normalizes and filters malformed stored records', async () => {
-    backingStore.set(STORAGE_KEY, 'not-an-array');
-    assert.deepEqual(await listNotebooks(), []);
+  it('deletes body key safely when custom adapter omits remove()', async () => {
+    setStorageAdapter({
+      async get(key) {
+        return backingStore.get(key);
+      },
+      async set(key, value) {
+        backingStore.set(key, structuredClone(value));
+      },
+    });
+
+    const nb = await createNotebook('Án remove');
+    await updateNotebook(nb.id, { html: '<p>Efni</p>' });
+    assert.equal(backingStore.get(getNotebookBodyKey(nb.id)), '<p>Efni</p>');
+
+    assert.equal(await deleteNotebook(nb.id), true);
+    assert.equal(backingStore.get(getNotebookBodyKey(nb.id)), undefined);
+    assert.equal(await getNotebook(nb.id), null);
+  });
+
+  it('migrates legacy skrudda_notebooks_v1 lazily and idempotently', async () => {
+    let sanitizeCalls = 0;
+    setStorageAdapter({
+      async get(key) {
+        return backingStore.get(key);
+      },
+      async set(key, value) {
+        setLog.push(key);
+        backingStore.set(key, structuredClone(value));
+      },
+      async remove(key) {
+        removeLog.push(key);
+        backingStore.delete(key);
+      },
+      sanitize(html) {
+        sanitizeCalls += 1;
+        return sanitizeHtml(html);
+      },
+    });
 
     backingStore.set(STORAGE_KEY, [
+      null,
+      { id: '', title: 'Ógild' },
+      {
+        id: 'legacy-1',
+        title: '  Gömul\nbók ',
+        html: '<b>Feitletrað</b><script>evil()</script>',
+        createdAt: 1000,
+        updatedAt: 1500,
+      },
+      {
+        id: 'legacy-2',
+        title: 'Nýrri bók',
+        html: '<p>Innihald 2</p>',
+        createdAt: 2000,
+        updatedAt: 2500,
+      },
+    ]);
+
+    setLog = [];
+    removeLog = [];
+    const list = await listNotebooks();
+
+    assert.deepEqual(list.map((nb) => nb.id), ['legacy-2', 'legacy-1']);
+    assert.equal(list[1].title, 'Gömul bók');
+    assert.equal(list[1].createdAt, 1000);
+    assert.equal(list[1].updatedAt, 1500);
+    assert.equal(sanitizeCalls, 2, 'migration must sanitize each legacy record once');
+    assert.equal(backingStore.get(getNotebookBodyKey('legacy-1')), '<strong>Feitletrað</strong>');
+    assert.equal(backingStore.get(getNotebookBodyKey('legacy-2')), '<p>Innihald 2</p>');
+    assert.equal(backingStore.has(STORAGE_KEY), false, 'legacy v1 key must be cleared after migration');
+    assert.deepEqual(removeLog, [STORAGE_KEY]);
+    assert.equal(
+      setLog.indexOf(STORAGE_INDEX_KEY),
+      2,
+      'migration must write body keys before persisting v2 index',
+    );
+
+    // Subsequent listNotebooks must be idempotent and perform 0 sanitizations
+    sanitizeCalls = 0;
+    setLog = [];
+    const listAgain = await listNotebooks();
+    assert.deepEqual(listAgain.map((nb) => nb.id), ['legacy-2', 'legacy-1']);
+    assert.equal(sanitizeCalls, 0);
+    assert.deepEqual(setLog, []);
+
+    const full = await getNotebook('legacy-1');
+    assert.equal(full?.html, '<strong>Feitletrað</strong>');
+  });
+
+  it('gracefully normalizes and filters malformed legacy v1 and v2 index/body records', async () => {
+    // Malformed non-array legacy v1 payload
+    backingStore.set(STORAGE_KEY, 'not-an-array');
+    assert.deepEqual(await listNotebooks(), []);
+    assert.deepEqual(backingStore.get(STORAGE_INDEX_KEY), []);
+    assert.equal(backingStore.has(STORAGE_KEY), false);
+
+    // Malformed non-array v2 index
+    backingStore.set(STORAGE_INDEX_KEY, 'not-an-array');
+    assert.deepEqual(await listNotebooks(), []);
+
+    // Malformed v2 index entries and tampered/non-string body entries
+    backingStore.set(STORAGE_INDEX_KEY, [
       null,
       undefined,
       42,
@@ -603,18 +743,18 @@ describe('storage.js — CRUD, sorting, sanitization & malformed record handling
       {
         id: 'valid-older',
         title: '  Eldri\ntitill ',
-        html: '<b>Feitletrað</b><script>evil()</script>',
         createdAt: 1000,
         updatedAt: 1500,
       },
       {
         id: 'valid-bad-fields',
         title: 12345,
-        html: null,
         createdAt: Number.NaN,
         updatedAt: 'invalid',
       },
     ]);
+    backingStore.set(getNotebookBodyKey('valid-older'), '<b>Feitletrað</b><script>evil()</script>');
+    backingStore.set(getNotebookBodyKey('valid-bad-fields'), { broken: true });
 
     const list = await listNotebooks();
     assert.equal(list.length, 2, 'only records with valid non-empty IDs should remain');
@@ -622,18 +762,147 @@ describe('storage.js — CRUD, sorting, sanitization & malformed record handling
     const older = list.find((nb) => nb.id === 'valid-older');
     assert.ok(older);
     assert.equal(older.title, 'Eldri titill');
-    assert.equal(older.html, '<strong>Feitletrað</strong>');
     assert.equal(older.createdAt, 1000);
     assert.equal(older.updatedAt, 1500);
+
+    const olderFull = await getNotebook('valid-older');
+    assert.equal(olderFull?.html, '<strong>Feitletrað</strong>');
 
     const recovered = list.find((nb) => nb.id === 'valid-bad-fields');
     assert.ok(recovered);
     assert.equal(recovered.title, '');
-    assert.equal(recovered.html, '');
     assert.ok(Number.isFinite(recovered.createdAt), 'invalid createdAt must recover to finite timestamp');
     assert.ok(Number.isFinite(recovered.updatedAt), 'invalid updatedAt must recover to finite timestamp');
 
+    const recoveredFull = await getNotebook('valid-bad-fields');
+    assert.equal(recoveredFull?.html, '');
+
     assert.equal(list[0].id, 'valid-bad-fields', 'newer recovered timestamp should sort ahead of 1500');
+  });
+
+  it('invokes sanitizeHtml at most once for updateNotebook and getNotebook regardless of library size N', async () => {
+    let sanitizeCalls = 0;
+    const writtenKeys = [];
+
+    setStorageAdapter({
+      async get(key) {
+        return backingStore.get(key);
+      },
+      async set(key, value) {
+        writtenKeys.push(key);
+        backingStore.set(key, structuredClone(value));
+      },
+      async remove(key) {
+        backingStore.delete(key);
+      },
+      sanitize(html) {
+        sanitizeCalls += 1;
+        return sanitizeHtml(html);
+      },
+    });
+
+    const N = 50;
+    const index = [];
+    for (let i = 0; i < N; i += 1) {
+      const id = `nb-${i}`;
+      index.push({
+        id,
+        title: `Bók ${i}`,
+        createdAt: 1000 + i,
+        updatedAt: 1000 + i,
+      });
+      backingStore.set(getNotebookBodyKey(id), `<p>Innihald ${i}</p>`);
+    }
+    backingStore.set(STORAGE_INDEX_KEY, index);
+
+    // listNotebooks must perform 0 sanitizations
+    sanitizeCalls = 0;
+    const list = await listNotebooks();
+    assert.equal(list.length, N);
+    assert.equal(sanitizeCalls, 0, 'listNotebooks must not sanitize any notebook bodies');
+
+    // getNotebook must invoke sanitizeHtml at most once
+    sanitizeCalls = 0;
+    const target = await getNotebook('nb-25');
+    assert.equal(target?.html, '<p>Innihald 25</p>');
+    assert.ok(sanitizeCalls <= 1, `getNotebook must invoke sanitizeHtml at most once (got ${sanitizeCalls})`);
+
+    // updateNotebook must invoke sanitizeHtml at most once and write only 2 keys
+    sanitizeCalls = 0;
+    writtenKeys.length = 0;
+    const updated = await updateNotebook('nb-25', {
+      title: 'Breytt bók 25',
+      html: '<p>Nýtt efni</p><script>bad()</script>',
+    });
+    assert.equal(updated?.html, '<p>Nýtt efni</p>');
+    assert.ok(sanitizeCalls <= 1, `updateNotebook must invoke sanitizeHtml at most once (got ${sanitizeCalls})`);
+    assert.deepEqual(
+      writtenKeys,
+      [`${STORAGE_BODY_KEY_PREFIX}nb-25`, STORAGE_INDEX_KEY],
+      'updateNotebook must only write the modified body key and compact index key',
+    );
+  });
+
+  it('onNotebooksChanged reacts to v2 index changes without sanitizing bodies', () => {
+    const listeners = new Set();
+    const prevChrome = globalThis.chrome;
+    globalThis.chrome = {
+      storage: {
+        onChanged: {
+          addListener(fn) {
+            listeners.add(fn);
+          },
+          removeListener(fn) {
+            listeners.delete(fn);
+          },
+        },
+      },
+    };
+
+    try {
+      const received = [];
+      const unsubscribe = onNotebooksChanged((nextList) => {
+        received.push(nextList);
+      });
+
+      const emit = (changes, areaName = 'local') => {
+        for (const fn of listeners) {
+          fn(changes, areaName);
+        }
+      };
+
+      // Body-only or non-local changes should be ignored
+      emit({ [getNotebookBodyKey('a')]: { newValue: '<p>Hi</p>' } }, 'local');
+      emit({ [STORAGE_INDEX_KEY]: { newValue: [{ id: 'a', title: 'Sync', createdAt: 1, updatedAt: 1 }] } }, 'sync');
+      assert.equal(received.length, 0);
+
+      // Index update (create/rename/delete) should emit normalized sorted metadata
+      emit({
+        [STORAGE_INDEX_KEY]: {
+          newValue: [
+            { id: 'older', title: 'Eldri', createdAt: 100, updatedAt: 100 },
+            { id: 'newer', title: '  Nýrri\n ', createdAt: 200, updatedAt: 300 },
+            { id: '', title: 'Ógild' },
+          ],
+        },
+      });
+
+      assert.equal(received.length, 1);
+      assert.deepEqual(received[0], [
+        { id: 'newer', title: 'Nýrri', createdAt: 200, updatedAt: 300 },
+        { id: 'older', title: 'Eldri', createdAt: 100, updatedAt: 100 },
+      ]);
+
+      unsubscribe();
+      emit({ [STORAGE_INDEX_KEY]: { newValue: [] } });
+      assert.equal(received.length, 1, 'unsubscribed listener must not fire');
+    } finally {
+      if (prevChrome === undefined) {
+        delete globalThis.chrome;
+      } else {
+        globalThis.chrome = prevChrome;
+      }
+    }
   });
 });
 
