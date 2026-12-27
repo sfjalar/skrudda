@@ -2243,8 +2243,24 @@ describe('editor.js — toolbar state coalescing, visibility gating, and diffing
       execCommand() {
         return true;
       },
-      createTreeWalker() {
-        return { nextNode: () => null };
+      createTreeWalker(root, whatToShow) {
+        const showText = whatToShow === 4;
+        const stack = root?.children ? [...root.children].reverse() : [];
+        return {
+          nextNode() {
+            while (stack.length > 0) {
+              const node = stack.pop();
+              if (node.nodeType === TEXT_NODE) {
+                if (showText) return node;
+              } else if (node.children && node.children.length > 0) {
+                for (let i = node.children.length - 1; i >= 0; i -= 1) {
+                  stack.push(node.children[i]);
+                }
+              }
+            }
+            return null;
+          },
+        };
       },
       createRange() {
         return {
@@ -2413,6 +2429,8 @@ describe('editor.js — toolbar state coalescing, visibility gating, and diffing
       // Simulate a typing keystroke burst: input + selectionchange + keyup + mouseup
       h.resetCounts();
       h.editorEl.dispatchEvent('input');
+      assert.equal(h.editorEl.dataset.empty, 'false', 'non-empty body must remain marked non-empty after input');
+      assert.equal(h.editorEl.innerHTML, '<p>Halló</p>', 'non-empty body innerHTML must not be cleared on input');
       h.mockDocument.dispatchEvent('selectionchange');
       h.editorEl.dispatchEvent('keyup');
       h.editorEl.dispatchEvent('mouseup');
