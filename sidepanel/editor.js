@@ -447,6 +447,25 @@ export function createEditorController({
   let hasPendingInput = false;
   let hasPendingZwsp = false;
   let internalDrag = null;
+  let toolbarUpdateFrameId = null;
+  let toolbarUpdateTimerId = null;
+  let isDestroyed = false;
+
+  let lastHeadingLabel = headingBtnLabel ? headingBtnLabel.textContent : null;
+  const lastHeadingMenuChecked = new Map(
+    headingMenuItems.map((item) => [item, item.getAttribute?.('aria-checked') ?? null]),
+  );
+  const lastButtonPressed = new Map(
+    buttons.map((btn) => [btn, btn.getAttribute?.('aria-pressed') ?? null]),
+  );
+  let lastSelectionInEditor = false;
+  let isToolbarInactive =
+    (!headingBtnLabel || lastHeadingLabel === 'H') &&
+    headingMenuItems.every((item) => lastHeadingMenuChecked.get(item) === 'false') &&
+    buttons.every((btn) => {
+      const cmd = btn.dataset?.command;
+      return !cmd || cmd === 'undo' || cmd === 'redo' || lastButtonPressed.get(btn) === 'false';
+    });
 
   function getCleanBodyHtml() {
     if (isEditorDomEmpty(editorEl)) {
@@ -646,75 +665,136 @@ export function createEditorController({
     }
   }
 
+  function isEditorHidden() {
+    if (editorEl.isConnected === false) return true;
+    if (typeof editorEl.closest === 'function' && editorEl.closest('[hidden]')) {
+      return true;
+    }
+    let node = editorEl;
+    while (node) {
+      if (node.hidden) return true;
+      node = node.parentNode || node.parentElement || null;
+    }
+    return false;
+  }
+
+  function cancelScheduledToolbarStateUpdate() {
+    if (toolbarUpdateFrameId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(toolbarUpdateFrameId);
+      }
+      toolbarUpdateFrameId = null;
+    }
+    if (toolbarUpdateTimerId !== null) {
+      clearTimeout(toolbarUpdateTimerId);
+      toolbarUpdateTimerId = null;
+    }
+  }
+
+  function scheduleToolbarStateUpdate() {
+    if (isDestroyed || toolbarUpdateFrameId !== null || toolbarUpdateTimerId !== null) {
+      return;
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      toolbarUpdateFrameId = requestAnimationFrame(() => {
+        toolbarUpdateFrameId = null;
+        if (!isDestroyed) {
+          updateToolbarState();
+        }
+      });
+    } else {
+      toolbarUpdateTimerId = setTimeout(() => {
+        toolbarUpdateTimerId = null;
+        if (!isDestroyed) {
+          updateToolbarState();
+        }
+      }, 0);
+    }
+  }
+
   function updateToolbarState() {
+    cancelScheduledToolbarStateUpdate();
+
     const inEditor = isSelectionInside(editorEl);
     const sel = document.getSelection();
     const anchorNode = inEditor && sel ? sel.anchorNode : null;
     const activeHeading = inEditor && anchorNode ? findActiveHeadingTag(anchorNode, editorEl) : null;
 
     if (headingBtnLabel) {
-      headingBtnLabel.textContent = activeHeading ? activeHeading.toUpperCase() : 'H';
+      const nextLabel = activeHeading ? activeHeading.toUpperCase() : 'H';
+      if (lastHeadingLabel !== nextLabel) {
+        headingBtnLabel.textContent = nextLabel;
+        lastHeadingLabel = nextLabel;
+      }
     }
 
     for (const item of headingMenuItems) {
       const level = item.dataset.headingLevel;
       const checked = inEditor && level === (activeHeading || 'p');
-      item.setAttribute('aria-checked', checked ? 'true' : 'false');
+      const nextValue = checked ? 'true' : 'false';
+      if (lastHeadingMenuChecked.get(item) !== nextValue) {
+        item.setAttribute('aria-checked', nextValue);
+        lastHeadingMenuChecked.set(item, nextValue);
+      }
     }
 
     for (const btn of buttons) {
       const cmd = btn.dataset?.command;
       if (!cmd || cmd === 'undo' || cmd === 'redo') continue;
 
-      if (!inEditor || !anchorNode) {
-        btn.setAttribute('aria-pressed', 'false');
-        continue;
-      }
-
       let active = false;
-      switch (cmd) {
-        case 'heading':
-          active = Boolean(activeHeading);
-          break;
-        case 'highlight':
-          active = Boolean(findAncestorMark(anchorNode, editorEl));
-          break;
-        case 'bold': {
-          const state = safeQueryCommandState('bold');
-          active = state !== null
-            ? state
-            : Boolean(findAncestorTag(anchorNode, 'B', editorEl) || findAncestorTag(anchorNode, 'STRONG', editorEl));
-          break;
+      if (inEditor && anchorNode) {
+        switch (cmd) {
+          case 'heading':
+            active = Boolean(activeHeading);
+            break;
+          case 'highlight':
+            active = Boolean(findAncestorMark(anchorNode, editorEl));
+            break;
+          case 'bold': {
+            const state = safeQueryCommandState('bold');
+            active = state !== null
+              ? state
+              : Boolean(findAncestorTag(anchorNode, 'B', editorEl) || findAncestorTag(anchorNode, 'STRONG', editorEl));
+            break;
+          }
+          case 'italic': {
+            const state = safeQueryCommandState('italic');
+            active = state !== null
+              ? state
+              : Boolean(findAncestorTag(anchorNode, 'I', editorEl) || findAncestorTag(anchorNode, 'EM', editorEl));
+            break;
+          }
+          case 'strikeThrough': {
+            const state = safeQueryCommandState('strikeThrough');
+            active = state !== null
+              ? state
+              : Boolean(
+                findAncestorTag(anchorNode, 'S', editorEl) ||
+                findAncestorTag(anchorNode, 'STRIKE', editorEl) ||
+                findAncestorTag(anchorNode, 'DEL', editorEl),
+              );
+            break;
+          }
+          case 'insertUnorderedList': {
+            const state = safeQueryCommandState('insertUnorderedList');
+            active = state !== null ? state : Boolean(findAncestorTag(anchorNode, 'UL', editorEl));
+            break;
+          }
+          default:
+            active = false;
         }
-        case 'italic': {
-          const state = safeQueryCommandState('italic');
-          active = state !== null
-            ? state
-            : Boolean(findAncestorTag(anchorNode, 'I', editorEl) || findAncestorTag(anchorNode, 'EM', editorEl));
-          break;
-        }
-        case 'strikeThrough': {
-          const state = safeQueryCommandState('strikeThrough');
-          active = state !== null
-            ? state
-            : Boolean(
-              findAncestorTag(anchorNode, 'S', editorEl) ||
-              findAncestorTag(anchorNode, 'STRIKE', editorEl) ||
-              findAncestorTag(anchorNode, 'DEL', editorEl),
-            );
-          break;
-        }
-        case 'insertUnorderedList': {
-          const state = safeQueryCommandState('insertUnorderedList');
-          active = state !== null ? state : Boolean(findAncestorTag(anchorNode, 'UL', editorEl));
-          break;
-        }
-        default:
-          active = false;
       }
 
-      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      const nextValue = active ? 'true' : 'false';
+      if (lastButtonPressed.get(btn) !== nextValue) {
+        btn.setAttribute('aria-pressed', nextValue);
+        lastButtonPressed.set(btn, nextValue);
+      }
     }
+
+    lastSelectionInEditor = Boolean(inEditor && anchorNode);
+    isToolbarInactive = !lastSelectionInEditor;
   }
 
   function setBlockFormat(level, { recordHistory = true } = {}) {
@@ -1561,21 +1641,28 @@ export function createEditorController({
         placeCaretAtStart(editorEl);
       }
     }
-    updateToolbarState();
+    scheduleToolbarStateUpdate();
     scheduleHistoryCommit();
     onChange?.();
   });
 
   addListener(editorEl, 'keyup', () => {
-    updateToolbarState();
+    scheduleToolbarStateUpdate();
   });
 
   addListener(editorEl, 'mouseup', () => {
-    updateToolbarState();
+    scheduleToolbarStateUpdate();
   });
 
   addListener(document, 'selectionchange', () => {
-    updateToolbarState();
+    if (isEditorHidden()) {
+      return;
+    }
+    const inEditor = isSelectionInside(editorEl);
+    if (!inEditor && !lastSelectionInEditor && isToolbarInactive) {
+      return;
+    }
+    scheduleToolbarStateUpdate();
   });
 
   try {
@@ -1630,6 +1717,8 @@ export function createEditorController({
     closeMenus,
 
     destroy() {
+      isDestroyed = true;
+      cancelScheduledToolbarStateUpdate();
       clearHistoryTimer();
       hasPendingInput = false;
       hasPendingZwsp = false;

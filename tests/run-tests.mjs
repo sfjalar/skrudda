@@ -16,10 +16,10 @@ import {
 } from '../sidepanel/sanitizer.js';
 import { createHistoryStack } from '../sidepanel/history.js';
 import {
+  createEditorController,
   extractCleanHtmlFromDataTransfer,
   extractSingleLineTextFromDataTransfer,
   isEditorDomEmpty,
-  createEditorController,
 } from '../sidepanel/editor.js';
 import {
   STORAGE_KEY,
@@ -281,6 +281,91 @@ describe('MV3 CSP & HTML/CSS/JS Integrity', () => {
       false,
       'sidepanel/index.html must not contain any http://, https://, or protocol-relative href/src URLs',
     );
+  });
+
+  it('sidepanel/index.html has zero external <link> tags and loads local ./styles.css', () => {
+    const htmlWithoutComments = html.replace(/<!--[\s\S]*?-->/g, '');
+    const linkMatches = Array.from(htmlWithoutComments.matchAll(/<link\b([^>]*)>/gi));
+    assert.ok(linkMatches.length > 0, 'sidepanel/index.html must include a stylesheet <link>');
+
+    let hasLocalStylesheet = false;
+    for (const [, attrs] of linkMatches) {
+      const hrefMatch = attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i);
+      assert.ok(hrefMatch, 'Every <link> tag must have an href attribute');
+
+      const href = hrefMatch[1].trim();
+      assert.ok(
+        !/^https?:\/\//i.test(href) && !href.startsWith('//'),
+        `sidepanel/index.html must not contain external <link> href: ${href}`,
+      );
+      assert.ok(
+        !path.isAbsolute(href) && !/^[a-z]+:/i.test(href),
+        `<link> href must be a relative path: ${href}`,
+      );
+
+      const resolved = path.resolve(resolveProjectFile('sidepanel'), href);
+      assert.ok(fs.existsSync(resolved), `Referenced <link> asset ${href} must exist on disk`);
+      if (href === './styles.css') {
+        hasLocalStylesheet = true;
+      }
+    }
+
+    assert.equal(hasLocalStylesheet, true, 'sidepanel/index.html must link ./styles.css');
+  });
+
+  it('sidepanel/styles.css self-hosts all @font-face WOFF2 files locally', () => {
+    const cleanCss = stripCssComments(stylesCss);
+    const fontFaceBlocks = Array.from(
+      cleanCss.matchAll(/@font-face\s*\{([^}]*)\}/gi),
+      (m) => m[1],
+    );
+
+    assert.ok(fontFaceBlocks.length >= 6, 'styles.css must declare local @font-face rules for all font subsets');
+
+    const families = new Set();
+    const fontUrls = [];
+
+    for (const block of fontFaceBlocks) {
+      const familyMatch = block.match(/font-family\s*:\s*["']?([^;"']+)["']?/i);
+      assert.ok(familyMatch, 'Every @font-face block must declare font-family');
+      families.add(familyMatch[1].trim());
+
+      assert.match(
+        block,
+        /font-display\s*:\s*swap\b/i,
+        'Every @font-face block must declare font-display: swap',
+      );
+
+      const urls = Array.from(
+        block.matchAll(/url\(\s*["']?([^)"']+)["']?\s*\)/gi),
+        (m) => m[1].trim(),
+      );
+      assert.ok(urls.length > 0, 'Every @font-face block must reference a font URL');
+
+      for (const fontUrl of urls) {
+        assert.ok(
+          !/^https?:\/\//i.test(fontUrl) && !fontUrl.startsWith('//'),
+          `@font-face must not reference external font URL: ${fontUrl}`,
+        );
+        assert.match(
+          fontUrl,
+          /^\.\/fonts\/[a-z0-9-]+\.woff2$/i,
+          `@font-face src must point to a relative ./fonts/*.woff2 file, got: ${fontUrl}`,
+        );
+
+        const resolvedFont = path.resolve(resolveProjectFile('sidepanel'), fontUrl);
+        assert.ok(fs.existsSync(resolvedFont), `Bundled font file ${fontUrl} must exist on disk`);
+
+        const header = fs.readFileSync(resolvedFont).subarray(0, 4).toString('ascii');
+        assert.equal(header, 'wOF2', `Bundled font file ${fontUrl} must have a valid WOFF2 header`);
+        fontUrls.push(fontUrl);
+      }
+    }
+
+    assert.ok(families.has('Wix Madefor Display'), 'styles.css must self-host Wix Madefor Display');
+    assert.ok(families.has('Instrument Sans'), 'styles.css must self-host Instrument Sans');
+    assert.ok(families.has('Source Code Pro'), 'styles.css must self-host Source Code Pro');
+    assert.ok(fontUrls.length >= 6, 'All bundled WOFF2 font subsets must be referenced');
   });
 
   it('every getElementById(...) in sidepanel/app.js exists as an id="..." in sidepanel/index.html', () => {
@@ -1914,5 +1999,631 @@ describe('editor.js — deferred history snapshotting, isEditorDomEmpty, and ZWS
         controller.destroy();
       }
     });
+  });
+});
+
+// =============================================================================
+// 9. Unit Tests — sidepanel/editor.js (toolbar state coalescing, gating & diffing)
+// =============================================================================
+
+describe('editor.js — toolbar state coalescing, visibility gating, and diffing', () => {
+  const ELEMENT_NODE = 1;
+  const TEXT_NODE = 3;
+
+  function createMockDomHarness({ withRaf = true } = {}) {
+    const counts = {
+      queryCommandState: 0,
+      setAttribute: 0,
+      labelWrites: 0,
+      rafScheduled: 0,
+      rafCancelled: 0,
+    };
+
+    const commandStates = {
+      bold: false,
+      italic: false,
+      strikeThrough: false,
+      insertUnorderedList: false,
+    };
+
+    function createMockElement(tagName, { dataset = {}, attrs = {}, hidden = false, textContent = '' } = {}) {
+      const listeners = new Map();
+      const attrMap = new Map(Object.entries(attrs));
+      let text = textContent;
+      let labelWriteTracked = false;
+
+      const el = {
+        nodeType: ELEMENT_NODE,
+        tagName: tagName.toUpperCase(),
+        parentNode: null,
+        children: [],
+        dataset: { ...dataset },
+        hidden,
+        disabled: false,
+        innerHTML: '',
+        _connected: true,
+        get isConnected() {
+          if (!this._connected) return false;
+          let cur = this.parentNode;
+          while (cur) {
+            if (cur._connected === false) return false;
+            cur = cur.parentNode;
+          }
+          return true;
+        },
+        set isConnected(val) {
+          this._connected = Boolean(val);
+        },
+        get textContent() {
+          return text;
+        },
+        set textContent(val) {
+          text = String(val);
+          if (labelWriteTracked) {
+            counts.labelWrites += 1;
+          }
+        },
+        _trackLabelWrites() {
+          labelWriteTracked = true;
+        },
+        appendChild(child) {
+          child.parentNode = this;
+          this.children.push(child);
+          return child;
+        },
+        contains(target) {
+          let cur = target;
+          while (cur) {
+            if (cur === this) return true;
+            cur = cur.parentNode;
+          }
+          return false;
+        },
+        closest(selector) {
+          if (selector === '[hidden]') {
+            let cur = this;
+            while (cur) {
+              if (cur.hidden) return cur;
+              cur = cur.parentNode;
+            }
+          }
+          return null;
+        },
+        getAttribute(name) {
+          return attrMap.has(name) ? attrMap.get(name) : null;
+        },
+        setAttribute(name, value) {
+          counts.setAttribute += 1;
+          attrMap.set(name, String(value));
+        },
+        querySelector(selector) {
+          if (selector.includes('#heading-btn-label') || selector.includes('.heading-btn-label')) {
+            return this._labelEl || null;
+          }
+          return null;
+        },
+        querySelectorAll(selector) {
+          if (selector === '[data-heading-level]') {
+            return this.children.filter((child) => child.dataset?.headingLevel);
+          }
+          return [];
+        },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, new Set());
+          listeners.get(type).add(fn);
+        },
+        removeEventListener(type, fn) {
+          listeners.get(type)?.delete(fn);
+        },
+        dispatchEvent(type, event = {}) {
+          for (const fn of Array.from(listeners.get(type) || [])) {
+            fn(event);
+          }
+        },
+        focus() {
+          mockDocument.activeElement = this;
+        },
+      };
+      return el;
+    }
+
+    function createMockTextNode(value, parentNode) {
+      const node = {
+        nodeType: TEXT_NODE,
+        nodeValue: value,
+        parentNode,
+        get isConnected() {
+          return Boolean(this.parentNode?.isConnected);
+        },
+      };
+      if (parentNode) {
+        parentNode.children.push(node);
+      }
+      return node;
+    }
+
+    const viewEditor = createMockElement('section', { hidden: false });
+    const titleEl = createMockElement('h1');
+    const editorEl = createMockElement('div');
+    const outsideEl = createMockElement('div');
+    viewEditor.appendChild(titleEl);
+    viewEditor.appendChild(editorEl);
+
+    const headingBtnLabel = createMockElement('span', { textContent: 'H' });
+    headingBtnLabel._trackLabelWrites();
+
+    const headingBtn = createMockElement('button', {
+      dataset: { command: 'heading' },
+      attrs: { 'aria-pressed': 'false', 'aria-expanded': 'false' },
+    });
+    headingBtn._labelEl = headingBtnLabel;
+
+    const boldBtn = createMockElement('button', {
+      dataset: { command: 'bold' },
+      attrs: { 'aria-pressed': 'false' },
+    });
+    const italicBtn = createMockElement('button', {
+      dataset: { command: 'italic' },
+      attrs: { 'aria-pressed': 'false' },
+    });
+    const strikeBtn = createMockElement('button', {
+      dataset: { command: 'strikeThrough' },
+      attrs: { 'aria-pressed': 'false' },
+    });
+    const listBtn = createMockElement('button', {
+      dataset: { command: 'insertUnorderedList' },
+      attrs: { 'aria-pressed': 'false' },
+    });
+    const highlightBtn = createMockElement('button', {
+      dataset: { command: 'highlight' },
+      attrs: { 'aria-pressed': 'false' },
+    });
+    const undoBtn = createMockElement('button', { dataset: { command: 'undo' } });
+    const redoBtn = createMockElement('button', { dataset: { command: 'redo' } });
+
+    const toolbarButtons = [
+      headingBtn,
+      boldBtn,
+      italicBtn,
+      strikeBtn,
+      listBtn,
+      highlightBtn,
+      undoBtn,
+      redoBtn,
+    ];
+
+    const headingMenuEl = createMockElement('div', { hidden: true });
+    const menuItems = {};
+    for (const level of ['h1', 'h2', 'h3', 'p']) {
+      const item = createMockElement('button', {
+        dataset: { headingLevel: level },
+        attrs: { 'aria-checked': 'false' },
+      });
+      headingMenuEl.appendChild(item);
+      menuItems[level] = item;
+    }
+
+    let selectionState = {
+      rangeCount: 0,
+      anchorNode: null,
+      focusNode: null,
+      anchorOffset: 0,
+      isCollapsed: true,
+      getRangeAt() {
+        return {
+          startContainer: this.anchorNode,
+          endContainer: this.focusNode,
+          startOffset: this.anchorOffset,
+          endOffset: this.anchorOffset,
+        };
+      },
+      removeAllRanges() {
+        this.rangeCount = 0;
+        this.anchorNode = null;
+        this.focusNode = null;
+      },
+      addRange(range) {
+        this.rangeCount = 1;
+        this.anchorNode = range.startContainer;
+        this.focusNode = range.endContainer;
+        this.anchorOffset = range.startOffset;
+      },
+    };
+
+    const docListeners = new Map();
+    const mockDocument = {
+      activeElement: null,
+      getSelection() {
+        return selectionState;
+      },
+      queryCommandState(cmd) {
+        counts.queryCommandState += 1;
+        return Boolean(commandStates[cmd]);
+      },
+      execCommand() {
+        return true;
+      },
+      createTreeWalker() {
+        return { nextNode: () => null };
+      },
+      createRange() {
+        return {
+          startContainer: null,
+          endContainer: null,
+          startOffset: 0,
+          endOffset: 0,
+          selectNodeContents(el) {
+            this.startContainer = el;
+            this.endContainer = el;
+          },
+          setStart(node, offset) {
+            this.startContainer = node;
+            this.startOffset = offset;
+          },
+          setEnd(node, offset) {
+            this.endContainer = node;
+            this.endOffset = offset;
+          },
+          collapse() {},
+          toString() {
+            return '';
+          },
+        };
+      },
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        docListeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(type, event = {}) {
+        for (const fn of Array.from(docListeners.get(type) || [])) {
+          fn(event);
+        }
+      },
+    };
+
+    let nextFrameId = 1;
+    const pendingFrames = new Map();
+
+    const prevDocument = globalThis.document;
+    const prevNode = globalThis.Node;
+    const prevNodeFilter = globalThis.NodeFilter;
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevCancelRaf = globalThis.cancelAnimationFrame;
+
+    globalThis.document = mockDocument;
+    globalThis.Node = { ELEMENT_NODE, TEXT_NODE };
+    globalThis.NodeFilter = { SHOW_TEXT: 4 };
+
+    if (withRaf) {
+      globalThis.requestAnimationFrame = (cb) => {
+        counts.rafScheduled += 1;
+        const id = nextFrameId++;
+        pendingFrames.set(id, cb);
+        return id;
+      };
+      globalThis.cancelAnimationFrame = (id) => {
+        if (pendingFrames.delete(id)) {
+          counts.rafCancelled += 1;
+        }
+      };
+    } else {
+      delete globalThis.requestAnimationFrame;
+      delete globalThis.cancelAnimationFrame;
+    }
+
+    function setSelection(node) {
+      if (!node) {
+        selectionState.rangeCount = 0;
+        selectionState.anchorNode = null;
+        selectionState.focusNode = null;
+        return;
+      }
+      selectionState.rangeCount = 1;
+      selectionState.anchorNode = node;
+      selectionState.focusNode = node;
+      selectionState.anchorOffset = 0;
+    }
+
+    function flushAnimationFrames() {
+      const entries = Array.from(pendingFrames.entries());
+      pendingFrames.clear();
+      for (const [, cb] of entries) {
+        cb(0);
+      }
+    }
+
+    function resetCounts() {
+      counts.queryCommandState = 0;
+      counts.setAttribute = 0;
+      counts.labelWrites = 0;
+      counts.rafScheduled = 0;
+      counts.rafCancelled = 0;
+    }
+
+    function restoreGlobals() {
+      if (prevDocument === undefined) delete globalThis.document;
+      else globalThis.document = prevDocument;
+
+      if (prevNode === undefined) delete globalThis.Node;
+      else globalThis.Node = prevNode;
+
+      if (prevNodeFilter === undefined) delete globalThis.NodeFilter;
+      else globalThis.NodeFilter = prevNodeFilter;
+
+      if (prevRaf === undefined) delete globalThis.requestAnimationFrame;
+      else globalThis.requestAnimationFrame = prevRaf;
+
+      if (prevCancelRaf === undefined) delete globalThis.cancelAnimationFrame;
+      else globalThis.cancelAnimationFrame = prevCancelRaf;
+    }
+
+    const controller = createEditorController({
+      titleEl,
+      editorEl,
+      toolbarButtons,
+      headingMenuEl,
+      onChange() {},
+    });
+
+    return {
+      controller,
+      counts,
+      commandStates,
+      viewEditor,
+      titleEl,
+      editorEl,
+      outsideEl,
+      headingBtn,
+      headingBtnLabel,
+      boldBtn,
+      italicBtn,
+      strikeBtn,
+      listBtn,
+      highlightBtn,
+      menuItems,
+      pendingFrames,
+      mockDocument,
+      createMockElement,
+      createMockTextNode,
+      setSelection,
+      flushAnimationFrames,
+      resetCounts,
+      restoreGlobals,
+    };
+  }
+
+  it('coalesces input, selectionchange, keyup, and mouseup bursts into 1 rAF pass with 0 no-op DOM writes', () => {
+    const h = createMockDomHarness();
+    try {
+      const p = h.createMockElement('p');
+      const text = h.createMockTextNode('Halló', p);
+      h.editorEl.appendChild(p);
+      h.editorEl.innerHTML = '<p>Halló</p>';
+      h.setSelection(text);
+
+      // Initial synchronous sync sets <p> menu item checked; other attributes already match defaults.
+      h.controller.updateToolbarState();
+      assert.equal(h.menuItems.p.getAttribute('aria-checked'), 'true');
+      assert.equal(h.counts.setAttribute, 1, 'initial sync should only write the changed p menu item');
+      assert.equal(h.counts.labelWrites, 0, 'heading label already defaults to H');
+
+      // Simulate a typing keystroke burst: input + selectionchange + keyup + mouseup
+      h.resetCounts();
+      h.editorEl.dispatchEvent('input');
+      h.mockDocument.dispatchEvent('selectionchange');
+      h.editorEl.dispatchEvent('keyup');
+      h.editorEl.dispatchEvent('mouseup');
+
+      assert.equal(h.counts.rafScheduled, 1, 'event burst must coalesce into a single requestAnimationFrame');
+      assert.equal(h.counts.queryCommandState, 0, 'must not queryCommandState synchronously during event burst');
+      assert.equal(h.counts.setAttribute, 0, 'must not write DOM attributes synchronously during event burst');
+
+      h.flushAnimationFrames();
+
+      assert.equal(h.counts.queryCommandState, 4, 'coalesced frame should run 1 pass (4 queryCommandState calls)');
+      assert.equal(h.counts.setAttribute, 0, 'unchanged toolbar state must perform 0 setAttribute writes');
+      assert.equal(h.counts.labelWrites, 0, 'unchanged heading label must perform 0 textContent writes');
+    } finally {
+      h.controller.destroy();
+      h.restoreGlobals();
+    }
+  });
+
+  it('falls back to setTimeout coalescing when requestAnimationFrame is unavailable', async () => {
+    const h = createMockDomHarness({ withRaf: false });
+    try {
+      const h2 = h.createMockElement('h2');
+      const text = h.createMockTextNode('Kafli', h2);
+      h.editorEl.appendChild(h2);
+      h.setSelection(text);
+
+      h.resetCounts();
+      h.editorEl.dispatchEvent('keyup');
+      h.mockDocument.dispatchEvent('selectionchange');
+      h.editorEl.dispatchEvent('mouseup');
+
+      assert.equal(h.counts.queryCommandState, 0, 'fallback timer must defer update asynchronously');
+
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      assert.equal(h.counts.queryCommandState, 4, 'fallback timer must coalesce burst into 1 pass');
+      assert.equal(h.headingBtnLabel.textContent, 'H2');
+      assert.equal(h.headingBtn.getAttribute('aria-pressed'), 'true');
+      assert.equal(h.menuItems.h2.getAttribute('aria-checked'), 'true');
+    } finally {
+      h.controller.destroy();
+      h.restoreGlobals();
+    }
+  });
+
+  it('skips document selectionchange updates when editorEl is inside a [hidden] ancestor or disconnected', () => {
+    const h = createMockDomHarness();
+    try {
+      const outsideText = h.createMockTextNode('Yfirlit', h.outsideEl);
+      h.setSelection(outsideText);
+
+      // Hidden ancestor (#view-editor hidden)
+      h.viewEditor.hidden = true;
+      h.resetCounts();
+      for (let i = 0; i < 25; i += 1) {
+        h.mockDocument.dispatchEvent('selectionchange');
+      }
+      assert.equal(h.counts.rafScheduled, 0, 'hidden view must schedule 0 frames on selectionchange');
+      assert.equal(h.counts.queryCommandState, 0);
+      assert.equal(h.counts.setAttribute, 0);
+      assert.equal(h.counts.labelWrites, 0);
+
+      // Disconnected editorEl
+      h.viewEditor.hidden = false;
+      h.editorEl.isConnected = false;
+      const p = h.createMockElement('p');
+      const innerText = h.createMockTextNode('Efni', p);
+      h.editorEl.appendChild(p);
+      h.setSelection(innerText);
+
+      h.resetCounts();
+      for (let i = 0; i < 10; i += 1) {
+        h.mockDocument.dispatchEvent('selectionchange');
+      }
+      assert.equal(h.counts.rafScheduled, 0, 'disconnected editorEl must schedule 0 frames on selectionchange');
+      assert.equal(h.counts.queryCommandState, 0);
+      assert.equal(h.counts.setAttribute, 0);
+    } finally {
+      h.controller.destroy();
+      h.restoreGlobals();
+    }
+  });
+
+  it('skips unchanged inactive selections outside editorEl and resumes when selection re-enters editorEl', () => {
+    const h = createMockDomHarness();
+    try {
+      const p = h.createMockElement('p');
+      const innerText = h.createMockTextNode('Texti', p);
+      h.editorEl.appendChild(p);
+      const outsideText = h.createMockTextNode('Titill', h.titleEl);
+
+      // Toolbar starts inactive -> selectionchange outside editorEl skips immediately
+      h.setSelection(outsideText);
+      h.resetCounts();
+      for (let i = 0; i < 10; i += 1) {
+        h.mockDocument.dispatchEvent('selectionchange');
+      }
+      assert.equal(h.counts.rafScheduled, 0, 'repeated outside selections while inactive must schedule 0 frames');
+
+      // Move selection into editorEl with bold active
+      h.commandStates.bold = true;
+      h.setSelection(innerText);
+      h.mockDocument.dispatchEvent('selectionchange');
+      assert.equal(h.counts.rafScheduled, 1);
+      h.flushAnimationFrames();
+      assert.equal(h.boldBtn.getAttribute('aria-pressed'), 'true');
+      assert.equal(h.menuItems.p.getAttribute('aria-checked'), 'true');
+
+      // Move selection back outside editorEl -> schedules 1 frame to clear active controls
+      h.resetCounts();
+      h.setSelection(outsideText);
+      h.mockDocument.dispatchEvent('selectionchange');
+      assert.equal(h.counts.rafScheduled, 1, 'leaving editorEl must schedule 1 frame to clear toolbar');
+      h.flushAnimationFrames();
+      assert.equal(h.boldBtn.getAttribute('aria-pressed'), 'false');
+      assert.equal(h.menuItems.p.getAttribute('aria-checked'), 'false');
+      assert.equal(h.counts.setAttribute, 2, 'only the 2 previously active controls should be written');
+
+      // Subsequent selections staying outside editorEl skip scheduling again
+      h.resetCounts();
+      for (let i = 0; i < 15; i += 1) {
+        h.mockDocument.dispatchEvent('selectionchange');
+      }
+      assert.equal(h.counts.rafScheduled, 0, 'unchanged inactive outside selections must schedule 0 frames');
+      assert.equal(h.counts.setAttribute, 0);
+    } finally {
+      h.controller.destroy();
+      h.restoreGlobals();
+    }
+  });
+
+  it('writes only changed attributes and heading label across formatting transitions', () => {
+    const h = createMockDomHarness();
+    try {
+      const h2 = h.createMockElement('h2');
+      const mark = h.createMockElement('mark');
+      const h2MarkText = h.createMockTextNode('Áhersla', mark);
+      h2.appendChild(mark);
+      h.editorEl.appendChild(h2);
+
+      // Move into <h2><mark> with bold + italic active
+      h.commandStates.bold = true;
+      h.commandStates.italic = true;
+      h.setSelection(h2MarkText);
+      h.resetCounts();
+      h.controller.updateToolbarState();
+
+      assert.equal(h.headingBtnLabel.textContent, 'H2');
+      assert.equal(h.counts.labelWrites, 1);
+      assert.equal(h.headingBtn.getAttribute('aria-pressed'), 'true');
+      assert.equal(h.boldBtn.getAttribute('aria-pressed'), 'true');
+      assert.equal(h.italicBtn.getAttribute('aria-pressed'), 'true');
+      assert.equal(h.highlightBtn.getAttribute('aria-pressed'), 'true');
+      assert.equal(h.strikeBtn.getAttribute('aria-pressed'), 'false');
+      assert.equal(h.listBtn.getAttribute('aria-pressed'), 'false');
+      assert.equal(h.menuItems.h2.getAttribute('aria-checked'), 'true');
+      assert.equal(h.menuItems.p.getAttribute('aria-checked'), 'false');
+      // 1 menu item (h2) + 4 buttons (heading, bold, italic, highlight) = 5 writes
+      assert.equal(h.counts.setAttribute, 5);
+
+      // Toggle only bold off while staying in <h2><mark> with italic active
+      h.commandStates.bold = false;
+      h.resetCounts();
+      h.controller.updateToolbarState();
+      assert.equal(h.boldBtn.getAttribute('aria-pressed'), 'false');
+      assert.equal(h.counts.setAttribute, 1, 'toggling bold off must only write bold aria-pressed');
+      assert.equal(h.counts.labelWrites, 0, 'unchanged heading label must not be rewritten');
+    } finally {
+      h.controller.destroy();
+      h.restoreGlobals();
+    }
+  });
+
+  it('cancels pending frames on synchronous updateToolbarState() and on destroy()', () => {
+    const h = createMockDomHarness();
+    try {
+      const p = h.createMockElement('p');
+      const text = h.createMockTextNode('Efni', p);
+      h.editorEl.appendChild(p);
+      h.setSelection(text);
+
+      // Queue frame, then call updateToolbarState() synchronously
+      h.resetCounts();
+      h.editorEl.dispatchEvent('keyup');
+      assert.equal(h.counts.rafScheduled, 1);
+      assert.equal(h.pendingFrames.size, 1);
+
+      h.controller.updateToolbarState();
+      assert.equal(h.counts.rafCancelled, 1, 'synchronous updateToolbarState must cancel pending frame');
+      assert.equal(h.pendingFrames.size, 0);
+
+      // Queue another frame, then call destroy()
+      h.resetCounts();
+      h.editorEl.dispatchEvent('mouseup');
+      assert.equal(h.counts.rafScheduled, 1);
+      assert.equal(h.pendingFrames.size, 1);
+
+      h.controller.destroy();
+      assert.equal(h.counts.rafCancelled, 1, 'destroy() must cancel any pending toolbar update frame');
+      assert.equal(h.pendingFrames.size, 0);
+
+      // Events after destroy() must not schedule or run updates
+      h.resetCounts();
+      h.mockDocument.dispatchEvent('selectionchange');
+      h.editorEl.dispatchEvent('keyup');
+      h.flushAnimationFrames();
+      assert.equal(h.counts.rafScheduled, 0);
+      assert.equal(h.counts.queryCommandState, 0);
+    } finally {
+      h.restoreGlobals();
+    }
   });
 });
