@@ -1,12 +1,25 @@
 import { formatNotebookCount, formatRelativeTime } from './formatters.js';
 import { buildClipboardHtml, extractPlainText } from './sanitizer.js';
 import {
-  listNotebooks,
+  filterNotebooks,
+  formatSearchCount,
+  getNotebookPreview,
+  hasActiveSearch,
+} from './search.js';
+import {
+  DEFAULT_SORT_MODE,
+  sortNotebooks,
+  getSortMode,
+  setSortMode,
+  getNotebookBodies,
+  listNotebooksWithBodies,
   getNotebook,
   createNotebook,
   updateNotebook,
+  toggleNotebookPin,
   deleteNotebook,
   onNotebooksChanged,
+  onSortModeChanged,
 } from './storage.js';
 import { createIcon } from './icons.js';
 import { createEditorController } from './editor.js';
@@ -20,8 +33,14 @@ const viewOverview = document.getElementById('view-overview');
 const viewEditor = document.getElementById('view-editor');
 
 const notebookCountEl = document.getElementById('notebook-count');
+const sortSelectEl = document.getElementById('sort-select');
+const notebookSearchInput = document.getElementById('notebook-search');
+const notebookSearchClearBtn = document.getElementById('notebook-search-clear');
 const notebookListEl = document.getElementById('notebook-list');
 const emptyStateEl = document.getElementById('empty-state');
+const searchEmptyStateEl = document.getElementById('search-empty-state');
+const searchEmptyBodyEl = document.getElementById('search-empty-body');
+const clearSearchBtn = document.getElementById('clear-search-btn');
 const openNewModalBtn = document.getElementById('open-new-modal');
 
 const btnBack = document.getElementById('btn-back');
@@ -46,6 +65,9 @@ const cancelDeleteModalBtn = document.getElementById('cancel-delete-modal');
 const confirmDeleteBtn = document.getElementById('confirm-delete-btn');
 
 let notebooks = [];
+let currentSortMode = DEFAULT_SORT_MODE;
+let searchQuery = '';
+let notebooksSyncVersion = 0;
 let currentNotebookId = null;
 let saveTimer = null;
 let isDirty = false;
@@ -155,19 +177,50 @@ async function copyRichContent({ html, plainText }) {
   return copied;
 }
 
-function createNotebookCard(notebook) {
+async function hydrateNotebooks(list) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const bodies = await getNotebookBodies(list.map((nb) => nb.id));
+  return list.map((nb) => ({
+    ...nb,
+    html: bodies.get(nb.id) ?? '',
+  }));
+}
+
+async function loadOverviewNotebooks() {
+  const version = ++notebooksSyncVersion;
+  const loaded = await listNotebooksWithBodies(currentSortMode);
+  if (version === notebooksSyncVersion) {
+    notebooks = loaded;
+  }
+  return notebooks;
+}
+
+function clearSearch({ focusInput = false } = {}) {
+  searchQuery = '';
+  notebookSearchInput.value = '';
+  notebookSearchClearBtn.hidden = true;
+  renderOverview();
+  if (focusInput) {
+    notebookSearchInput.focus();
+  }
+}
+
+function createNotebookCard(notebook, { headingTag = 'h2' } = {}) {
   const displayTitle = notebook.title || DEFAULT_TITLE;
+  const isPinned = notebook.pinned === true;
+  const previewText = getNotebookPreview(notebook.html);
 
   const article = document.createElement('article');
-  article.className = 'notebook-card';
+  article.className = isPinned ? 'notebook-card notebook-card-pinned' : 'notebook-card';
   article.setAttribute('role', 'listitem');
   article.dataset.id = notebook.id;
+  article.dataset.pinned = isPinned ? 'true' : 'false';
 
   const mainBtn = document.createElement('button');
   mainBtn.type = 'button';
   mainBtn.className = 'notebook-card-main';
 
-  const titleEl = document.createElement('h2');
+  const titleEl = document.createElement(headingTag);
   titleEl.className = 'notebook-card-title';
   titleEl.textContent = displayTitle;
 
@@ -175,10 +228,26 @@ function createNotebookCard(notebook) {
   timeEl.className = 'notebook-card-time';
   timeEl.textContent = formatRelativeTime(notebook.updatedAt);
 
-  mainBtn.append(titleEl, timeEl);
+  if (previewText) {
+    const previewEl = document.createElement('p');
+    previewEl.className = 'notebook-card-preview';
+    previewEl.textContent = previewText;
+    mainBtn.append(titleEl, previewEl, timeEl);
+  } else {
+    mainBtn.append(titleEl, timeEl);
+  }
 
   const actionsDiv = document.createElement('div');
   actionsDiv.className = 'notebook-card-actions';
+
+  const pinBtn = document.createElement('button');
+  pinBtn.type = 'button';
+  pinBtn.className = 'btn-icon btn-icon-pin';
+  pinBtn.dataset.action = 'pin';
+  pinBtn.setAttribute('aria-pressed', isPinned ? 'true' : 'false');
+  pinBtn.setAttribute('aria-label', isPinned ? `Losa ${displayTitle}` : `Festa ${displayTitle}`);
+  pinBtn.title = isPinned ? 'Losa' : 'Festa';
+  pinBtn.appendChild(createIcon(isPinned ? 'push_pin' : 'push_pin_outline', 18));
 
   const copyBtn = document.createElement('button');
   copyBtn.type = 'button';
@@ -186,7 +255,7 @@ function createNotebookCard(notebook) {
   copyBtn.dataset.action = 'copy';
   copyBtn.setAttribute('aria-label', `Afrita ${displayTitle}`);
   copyBtn.title = 'Afrita';
-  copyBtn.appendChild(createIcon('content_copy', 20));
+  copyBtn.appendChild(createIcon('content_copy', 18));
 
   const deleteBtn = document.createElement('button');
   deleteBtn.type = 'button';
@@ -194,22 +263,74 @@ function createNotebookCard(notebook) {
   deleteBtn.dataset.action = 'delete';
   deleteBtn.setAttribute('aria-label', `Eyða ${displayTitle}`);
   deleteBtn.title = 'Eyða';
-  deleteBtn.appendChild(createIcon('delete', 20));
+  deleteBtn.appendChild(createIcon('delete', 18));
 
-  actionsDiv.append(copyBtn, deleteBtn);
+  actionsDiv.append(pinBtn, copyBtn, deleteBtn);
   article.append(mainBtn, actionsDiv);
   return article;
 }
 
+function createGroupSection(headingId, label, items) {
+  const group = document.createElement('div');
+  group.className = 'notebook-group';
+
+  const heading = document.createElement('h2');
+  heading.id = headingId;
+  heading.className = 'notebook-group-title';
+  heading.textContent = label;
+
+  const list = document.createElement('div');
+  list.className = 'notebook-group-list';
+  list.setAttribute('role', 'list');
+  list.setAttribute('aria-labelledby', headingId);
+
+  for (const notebook of items) {
+    list.appendChild(createNotebookCard(notebook, { headingTag: 'h3' }));
+  }
+
+  group.append(heading, list);
+  return group;
+}
+
 function renderOverview() {
-  notebookCountEl.textContent = formatNotebookCount(notebooks.length);
-  emptyStateEl.hidden = notebooks.length > 0;
-  notebookListEl.hidden = notebooks.length === 0;
+  const isSearching = hasActiveSearch(searchQuery);
+  const visibleNotebooks = isSearching ? filterNotebooks(notebooks, searchQuery) : notebooks;
+
+  notebookSearchClearBtn.hidden = searchQuery.length === 0;
+  notebookCountEl.textContent = isSearching
+    ? formatSearchCount(visibleNotebooks.length, notebooks.length)
+    : formatNotebookCount(notebooks.length);
+
+  const showLibraryEmpty = !isSearching && notebooks.length === 0;
+  const showSearchEmpty = isSearching && visibleNotebooks.length === 0;
+
+  emptyStateEl.hidden = !showLibraryEmpty;
+  searchEmptyStateEl.hidden = !showSearchEmpty;
+  notebookListEl.hidden = visibleNotebooks.length === 0;
+
+  if (showSearchEmpty) {
+    searchEmptyBodyEl.textContent = `Engin minnisbók passar við „${searchQuery.trim()}“.`;
+  }
+
+  const pinnedNotebooks = visibleNotebooks.filter((nb) => nb.pinned === true);
+  const unpinnedNotebooks = visibleNotebooks.filter((nb) => nb.pinned !== true);
 
   const fragment = document.createDocumentFragment();
-  for (const notebook of notebooks) {
-    fragment.appendChild(createNotebookCard(notebook));
+  if (pinnedNotebooks.length === 0) {
+    notebookListEl.classList.remove('is-grouped');
+    notebookListEl.setAttribute('role', 'list');
+    for (const notebook of visibleNotebooks) {
+      fragment.appendChild(createNotebookCard(notebook, { headingTag: 'h2' }));
+    }
+  } else {
+    notebookListEl.classList.add('is-grouped');
+    notebookListEl.removeAttribute('role');
+    fragment.appendChild(createGroupSection('group-heading-pinned', 'Fest', pinnedNotebooks));
+    if (unpinnedNotebooks.length > 0) {
+      fragment.appendChild(createGroupSection('group-heading-other', 'Aðrar', unpinnedNotebooks));
+    }
   }
+
   notebookListEl.replaceChildren(fragment);
 }
 
@@ -272,8 +393,10 @@ async function drainSaveQueue() {
         const summary = {
           id: updated.id,
           title: updated.title,
+          html: updated.html,
           createdAt: updated.createdAt,
           updatedAt: updated.updatedAt,
+          pinned: updated.pinned === true,
         };
         const idx = notebooks.findIndex((item) => item.id === summary.id);
         if (idx >= 0) {
@@ -281,7 +404,7 @@ async function drainSaveQueue() {
         } else {
           notebooks.unshift(summary);
         }
-        notebooks.sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+        notebooks = sortNotebooks(notebooks, currentSortMode);
       }
     }
   } finally {
@@ -325,7 +448,7 @@ function resetEditorCopyFeedback() {
 async function openEditor(id, { focus = null } = {}) {
   const notebook = await getNotebook(id);
   if (!notebook) {
-    notebooks = await listNotebooks();
+    await loadOverviewNotebooks();
     renderOverview();
     return;
   }
@@ -367,7 +490,7 @@ async function showOverview() {
   currentNotebookId = null;
   isDirty = false;
 
-  notebooks = await listNotebooks();
+  notebooks = await loadOverviewNotebooks();
   renderOverview();
 
   viewEditor.hidden = true;
@@ -389,10 +512,40 @@ function openDeleteDialog(notebook) {
   deleteConfirmModal.showModal();
 }
 
+async function handleCardPin(id) {
+  const activeEl = document.activeElement;
+  const hadFocus =
+    activeEl?.closest?.('.notebook-card')?.dataset?.id === id &&
+    activeEl?.dataset?.action === 'pin';
+
+  const updated = await toggleNotebookPin(id);
+  if (!updated) {
+    await loadOverviewNotebooks();
+    renderOverview();
+    return;
+  }
+
+  const idx = notebooks.findIndex((item) => item.id === updated.id);
+  if (idx >= 0) {
+    notebooks[idx] = { ...notebooks[idx], ...updated };
+  } else {
+    await loadOverviewNotebooks();
+  }
+  notebooks = sortNotebooks(notebooks, currentSortMode);
+  renderOverview();
+
+  if (hadFocus) {
+    const nextPinBtn = Array.from(notebookListEl.querySelectorAll('.notebook-card'))
+      .find((el) => el.dataset.id === id)
+      ?.querySelector('button[data-action="pin"]');
+    nextPinBtn?.focus();
+  }
+}
+
 async function handleCardCopy(id, button) {
   const notebook = await getNotebook(id);
   if (!notebook) {
-    notebooks = await listNotebooks();
+    await loadOverviewNotebooks();
     renderOverview();
     return;
   }
@@ -408,14 +561,14 @@ async function handleCardCopy(id, button) {
     clearTimeout(existingTimer);
   }
 
-  setButtonIcon(button, 'check', 20);
+  setButtonIcon(button, 'check', 18);
   button.title = 'Afritað!';
   button.setAttribute('aria-label', `Afritað: ${displayTitle}`);
 
   const timer = setTimeout(() => {
     cardCopyTimers.delete(button);
     if (!button.isConnected) return;
-    setButtonIcon(button, 'content_copy', 20);
+    setButtonIcon(button, 'content_copy', 18);
     button.title = 'Afrita';
     button.setAttribute('aria-label', `Afrita ${displayTitle}`);
   }, COPY_FEEDBACK_MS);
@@ -457,7 +610,9 @@ function bindEvents() {
       const id = card?.dataset.id;
       if (!id) return;
 
-      if (actionBtn.dataset.action === 'copy') {
+      if (actionBtn.dataset.action === 'pin') {
+        await handleCardPin(id);
+      } else if (actionBtn.dataset.action === 'copy') {
         await handleCardCopy(id, actionBtn);
       } else if (actionBtn.dataset.action === 'delete') {
         const nb = notebooks.find((item) => item.id === id) || (await getNotebook(id));
@@ -474,6 +629,50 @@ function bindEvents() {
         await openEditor(id);
       }
     }
+  });
+
+  // Overview search input & clear controls
+  notebookSearchInput.addEventListener('input', () => {
+    searchQuery = notebookSearchInput.value;
+    notebookSearchClearBtn.hidden = searchQuery.length === 0;
+    renderOverview();
+  });
+
+  notebookSearchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !e.isComposing && searchQuery.length > 0) {
+      e.preventDefault();
+      clearSearch({ focusInput: true });
+    }
+  });
+
+  notebookSearchClearBtn.addEventListener('click', () => {
+    clearSearch({ focusInput: true });
+  });
+
+  clearSearchBtn.addEventListener('click', () => {
+    clearSearch({ focusInput: true });
+  });
+
+  viewOverview.addEventListener('keydown', (e) => {
+    if (
+      e.key === 'Escape' &&
+      !e.isComposing &&
+      searchQuery.length > 0 &&
+      !newNotebookModal.open &&
+      !deleteConfirmModal.open &&
+      e.target !== sortSelectEl
+    ) {
+      e.preventDefault();
+      clearSearch({ focusInput: true });
+    }
+  });
+
+  // Overview sort selector
+  sortSelectEl.addEventListener('change', async () => {
+    currentSortMode = await setSortMode(sortSelectEl.value);
+    sortSelectEl.value = currentSortMode;
+    notebooks = sortNotebooks(notebooks, currentSortMode);
+    renderOverview();
   });
 
   // New notebook modal
@@ -501,7 +700,7 @@ function bindEvents() {
     newNotebookModal.close();
 
     const created = await createNotebook(trimmedTitle);
-    notebooks = await listNotebooks();
+    await loadOverviewNotebooks();
     await openEditor(created.id, { focus: trimmedTitle ? 'body' : 'title' });
   });
 
@@ -565,7 +764,7 @@ function bindEvents() {
     }
 
     await deleteNotebook(idToDelete);
-    notebooks = await listNotebooks();
+    await loadOverviewNotebooks();
     renderOverview();
 
     if (deletingCurrent) {
@@ -587,8 +786,23 @@ function bindEvents() {
   });
 
   // Cross-window storage sync
-  onNotebooksChanged((updatedNotebooks) => {
-    notebooks = updatedNotebooks;
+  onNotebooksChanged(
+    async (updatedNotebooks) => {
+      const version = ++notebooksSyncVersion;
+      const hydrated = await hydrateNotebooks(updatedNotebooks);
+      if (version !== notebooksSyncVersion) return;
+      notebooks = sortNotebooks(hydrated, currentSortMode);
+      if (!viewOverview.hidden) {
+        renderOverview();
+      }
+    },
+    { getSortMode: () => currentSortMode },
+  );
+
+  onSortModeChanged((nextMode) => {
+    currentSortMode = nextMode;
+    sortSelectEl.value = currentSortMode;
+    notebooks = sortNotebooks(notebooks, currentSortMode);
     if (!viewOverview.hidden) {
       renderOverview();
     }
@@ -597,7 +811,9 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
-  notebooks = await listNotebooks();
+  currentSortMode = await getSortMode();
+  sortSelectEl.value = currentSortMode;
+  await loadOverviewNotebooks();
   renderOverview();
   viewEditor.hidden = true;
   viewOverview.hidden = false;

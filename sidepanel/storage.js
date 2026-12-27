@@ -3,6 +3,18 @@ import { sanitizeHtml } from './sanitizer.js';
 export const STORAGE_KEY = 'skrudda_notebooks_v1';
 export const STORAGE_INDEX_KEY = 'skrudda_notebooks_index_v2';
 export const STORAGE_BODY_KEY_PREFIX = 'skrudda_notebook_body_v2:';
+export const SORT_PREF_KEY = 'skrudda_sort_mode_v1';
+
+export const SORT_MODES = Object.freeze({
+  UPDATED: 'updated',
+  TITLE: 'title',
+  CREATED: 'created',
+});
+
+export const DEFAULT_SORT_MODE = SORT_MODES.UPDATED;
+
+const VALID_SORT_MODES = new Set(Object.values(SORT_MODES));
+const TITLE_COLLATOR = new Intl.Collator('is', { sensitivity: 'base', numeric: true });
 
 const memoryStore = new Map();
 let customAdapter = null;
@@ -37,6 +49,9 @@ function getAdapter() {
       async get(key) {
         const result = await area.get(key);
         return result?.[key];
+      },
+      async getMany(keys) {
+        return area.get(keys);
       },
       async set(key, value) {
         await area.set({ [key]: value });
@@ -97,6 +112,63 @@ function normalizeTitle(value) {
   return value.replace(/\r?\n/g, ' ').trim();
 }
 
+/**
+ * Normalizes a sort mode string to one of `SORT_MODES`, defaulting to `updated`.
+ * @param {unknown} value
+ * @returns {'updated' | 'title' | 'created'}
+ */
+export function normalizeSortMode(value) {
+  return typeof value === 'string' && VALID_SORT_MODES.has(value)
+    ? value
+    : DEFAULT_SORT_MODE;
+}
+
+function compareByUpdatedDesc(a, b) {
+  return b.updatedAt - a.updatedAt || b.createdAt - a.createdAt;
+}
+
+function compareNotebooks(a, b, sortMode = DEFAULT_SORT_MODE) {
+  const pinnedA = a.pinned === true;
+  const pinnedB = b.pinned === true;
+  if (pinnedA !== pinnedB) {
+    return pinnedA ? -1 : 1;
+  }
+
+  const mode = normalizeSortMode(sortMode);
+  if (mode === SORT_MODES.TITLE) {
+    const titleA = typeof a.title === 'string' ? a.title : '';
+    const titleB = typeof b.title === 'string' ? b.title : '';
+    const emptyA = titleA.length === 0;
+    const emptyB = titleB.length === 0;
+    if (emptyA !== emptyB) {
+      return emptyA ? 1 : -1;
+    }
+    if (!emptyA && !emptyB) {
+      const titleOrder = TITLE_COLLATOR.compare(titleA, titleB);
+      if (titleOrder !== 0) return titleOrder;
+    }
+    return compareByUpdatedDesc(a, b);
+  }
+
+  if (mode === SORT_MODES.CREATED) {
+    return b.createdAt - a.createdAt || b.updatedAt - a.updatedAt;
+  }
+
+  return compareByUpdatedDesc(a, b);
+}
+
+/**
+ * Returns a new array of notebooks sorted pinned-first using the requested sort mode.
+ * @param {Array<{id: string, title: string, createdAt: number, updatedAt: number, pinned?: boolean}>} list
+ * @param {'updated' | 'title' | 'created'} [sortMode=DEFAULT_SORT_MODE]
+ * @returns {Array<{id: string, title: string, createdAt: number, updatedAt: number, pinned?: boolean}>}
+ */
+export function sortNotebooks(list, sortMode = DEFAULT_SORT_MODE) {
+  if (!Array.isArray(list)) return [];
+  const mode = normalizeSortMode(sortMode);
+  return [...list].sort((a, b) => compareNotebooks(a, b, mode));
+}
+
 function normalizeMetadata(raw) {
   if (!raw || typeof raw !== 'object') return null;
 
@@ -121,23 +193,21 @@ function normalizeMetadata(raw) {
     title: normalizeTitle(raw.title),
     createdAt,
     updatedAt,
+    pinned: raw.pinned === true,
   };
 }
 
-function compareMetadataDesc(a, b) {
-  return b.updatedAt - a.updatedAt || b.createdAt - a.createdAt;
-}
-
-function normalizeAndSortIndex(rawList) {
+function normalizeAndSortIndex(rawList, sortMode = DEFAULT_SORT_MODE) {
   if (!Array.isArray(rawList)) return [];
 
+  const mode = normalizeSortMode(sortMode);
   const normalized = [];
   for (const item of rawList) {
     const meta = normalizeMetadata(item);
     if (meta) normalized.push(meta);
   }
 
-  normalized.sort(compareMetadataDesc);
+  normalized.sort((a, b) => compareNotebooks(a, b, mode));
 
   const seen = new Set();
   const deduped = [];
@@ -172,7 +242,7 @@ async function migrateLegacyNotebooks(adapter, rawLegacy) {
     });
   }
 
-  records.sort((a, b) => compareMetadataDesc(a.meta, b.meta));
+  records.sort((a, b) => compareNotebooks(a.meta, b.meta, DEFAULT_SORT_MODE));
 
   const seen = new Set();
   const index = [];
@@ -205,18 +275,131 @@ async function readIndex(adapter) {
 }
 
 /**
- * Returns all notebook metadata entries sorted by `updatedAt` descending (tie-break `createdAt` desc).
- * @returns {Promise<Array<{id: string, title: string, createdAt: number, updatedAt: number}>>}
+ * Reads the persisted overview sort mode preference.
+ * @returns {Promise<'updated' | 'title' | 'created'>}
  */
-export async function listNotebooks() {
+export async function getSortMode() {
   const adapter = getAdapter();
-  return readIndex(adapter);
+  return normalizeSortMode(await adapter.get(SORT_PREF_KEY));
+}
+
+/**
+ * Persists the overview sort mode preference.
+ * @param {string} mode
+ * @returns {Promise<'updated' | 'title' | 'created'>}
+ */
+export async function setSortMode(mode) {
+  const normalized = normalizeSortMode(mode);
+  const adapter = getAdapter();
+  await adapter.set(SORT_PREF_KEY, normalized);
+  return normalized;
+}
+
+/**
+ * Subscribes to external Chrome `storage.local` updates for the overview sort mode preference.
+ * Returns an unsubscribe function (no-op outside Chrome extension contexts).
+ * @param {(mode: 'updated' | 'title' | 'created') => void} callback
+ * @returns {() => void}
+ */
+export function onSortModeChanged(callback) {
+  if (
+    typeof callback !== 'function' ||
+    !globalThis.chrome?.storage?.onChanged?.addListener
+  ) {
+    return () => {};
+  }
+
+  const listener = (changes, areaName) => {
+    if (areaName !== 'local') return;
+    if (!Object.prototype.hasOwnProperty.call(changes, SORT_PREF_KEY)) return;
+    callback(normalizeSortMode(changes[SORT_PREF_KEY]?.newValue));
+  };
+
+  globalThis.chrome.storage.onChanged.addListener(listener);
+  return () => {
+    globalThis.chrome.storage.onChanged.removeListener(listener);
+  };
+}
+
+/**
+ * Returns all notebook metadata entries sorted pinned-first using `sortMode`
+ * (or the persisted sort mode when omitted).
+ * @param {'updated' | 'title' | 'created'} [sortMode]
+ * @returns {Promise<Array<{id: string, title: string, createdAt: number, updatedAt: number, pinned: boolean}>>}
+ */
+export async function listNotebooks(sortMode) {
+  const adapter = getAdapter();
+  const index = await readIndex(adapter);
+  const activeMode = sortMode !== undefined ? normalizeSortMode(sortMode) : await getSortMode();
+  return sortNotebooks(index, activeMode);
+}
+
+/**
+ * Loads raw HTML body strings for the given notebook IDs without sanitizing.
+ * Missing or non-string entries map to an empty string.
+ * @param {Array<string>} ids
+ * @returns {Promise<Map<string, string>>}
+ */
+export async function getNotebookBodies(ids) {
+  const bodies = new Map();
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return bodies;
+  }
+
+  const seen = new Set();
+  const uniqueIds = [];
+  for (const rawId of ids) {
+    if (typeof rawId !== 'string' || rawId.trim().length === 0 || seen.has(rawId)) {
+      continue;
+    }
+    seen.add(rawId);
+    uniqueIds.push(rawId);
+  }
+
+  if (uniqueIds.length === 0) {
+    return bodies;
+  }
+
+  const adapter = getAdapter();
+  const bodyKeys = uniqueIds.map((id) => getNotebookBodyKey(id));
+
+  if (typeof adapter.getMany === 'function') {
+    const result = await adapter.getMany(bodyKeys);
+    for (let i = 0; i < uniqueIds.length; i += 1) {
+      const value = result?.[bodyKeys[i]];
+      bodies.set(uniqueIds[i], typeof value === 'string' ? value : '');
+    }
+    return bodies;
+  }
+
+  const entries = await Promise.all(
+    uniqueIds.map(async (id, i) => [id, await adapter.get(bodyKeys[i])]),
+  );
+  for (const [id, value] of entries) {
+    bodies.set(id, typeof value === 'string' ? value : '');
+  }
+  return bodies;
+}
+
+/**
+ * Returns all notebooks sorted pinned-first with raw HTML bodies attached.
+ * @param {'updated' | 'title' | 'created'} [sortMode]
+ * @returns {Promise<Array<{id: string, title: string, html: string, createdAt: number, updatedAt: number, pinned: boolean}>>}
+ */
+export async function listNotebooksWithBodies(sortMode) {
+  const list = await listNotebooks(sortMode);
+  if (list.length === 0) return [];
+  const bodies = await getNotebookBodies(list.map((nb) => nb.id));
+  return list.map((nb) => ({
+    ...nb,
+    html: bodies.get(nb.id) ?? '',
+  }));
 }
 
 /**
  * Finds a notebook by ID and loads its HTML body, or returns `null` if not found.
  * @param {string} id
- * @returns {Promise<{id: string, title: string, html: string, createdAt: number, updatedAt: number} | null>}
+ * @returns {Promise<{id: string, title: string, html: string, createdAt: number, updatedAt: number, pinned: boolean} | null>}
  */
 export async function getNotebook(id) {
   const targetId = String(id ?? '');
@@ -236,7 +419,7 @@ export async function getNotebook(id) {
 /**
  * Creates and persists a new empty notebook.
  * @param {string} [title='']
- * @returns {Promise<{id: string, title: string, html: string, createdAt: number, updatedAt: number}>}
+ * @returns {Promise<{id: string, title: string, html: string, createdAt: number, updatedAt: number, pinned: boolean}>}
  */
 export async function createNotebook(title = '') {
   const adapter = getAdapter();
@@ -248,6 +431,7 @@ export async function createNotebook(title = '') {
     title: normalizeTitle(title),
     createdAt: now,
     updatedAt: now,
+    pinned: false,
   };
 
   await adapter.set(getNotebookBodyKey(meta.id), '');
@@ -261,11 +445,12 @@ export async function createNotebook(title = '') {
 }
 
 /**
- * Updates an existing notebook's title and/or HTML content and refreshes `updatedAt`.
+ * Updates an existing notebook's title, HTML content, and/or pinned state.
+ * Only bumps `updatedAt` when `title` or `html` is provided.
  * Returns `null` if no notebook matches `id`.
  * @param {string} id
- * @param {{ title?: string, html?: string }} patch
- * @returns {Promise<{id: string, title: string, html: string, createdAt: number, updatedAt: number} | null>}
+ * @param {{ title?: string, html?: string, pinned?: boolean }} patch
+ * @returns {Promise<{id: string, title: string, html: string, createdAt: number, updatedAt: number, pinned: boolean} | null>}
  */
 export async function updateNotebook(id, patch) {
   const targetId = String(id ?? '');
@@ -279,10 +464,16 @@ export async function updateNotebook(id, patch) {
   const sanitize = getSanitizer(adapter);
   const bodyKey = getNotebookBodyKey(existing.id);
 
-  const nextTitle = 'title' in updates ? normalizeTitle(updates.title) : existing.title;
+  const hasTitle = 'title' in updates;
+  const hasHtml = 'html' in updates;
+  const hasPinned = 'pinned' in updates;
+
+  const nextTitle = hasTitle ? normalizeTitle(updates.title) : existing.title;
+  const nextPinned = hasPinned ? updates.pinned === true : existing.pinned === true;
+  const nextUpdatedAt = hasTitle || hasHtml ? Date.now() : existing.updatedAt;
   let nextHtml;
 
-  if ('html' in updates) {
+  if (hasHtml) {
     nextHtml = normalizeBody(updates.html, sanitize);
     await adapter.set(bodyKey, nextHtml);
   } else {
@@ -294,7 +485,8 @@ export async function updateNotebook(id, patch) {
     id: existing.id,
     title: nextTitle,
     createdAt: existing.createdAt,
-    updatedAt: Date.now(),
+    updatedAt: nextUpdatedAt,
+    pinned: nextPinned,
   };
 
   current[index] = updatedMeta;
@@ -305,6 +497,35 @@ export async function updateNotebook(id, patch) {
     ...updatedMeta,
     html: nextHtml,
   };
+}
+
+/**
+ * Toggles a notebook's `pinned` state without reading/writing its HTML body or bumping `updatedAt`.
+ * Returns the updated metadata object, or `null` if no notebook matches `id`.
+ * @param {string} id
+ * @returns {Promise<{id: string, title: string, createdAt: number, updatedAt: number, pinned: boolean} | null>}
+ */
+export async function toggleNotebookPin(id) {
+  const targetId = String(id ?? '');
+  const adapter = getAdapter();
+  const current = await readIndex(adapter);
+  const index = current.findIndex((nb) => nb.id === targetId);
+  if (index === -1) return null;
+
+  const existing = current[index];
+  const updatedMeta = {
+    id: existing.id,
+    title: existing.title,
+    createdAt: existing.createdAt,
+    updatedAt: existing.updatedAt,
+    pinned: existing.pinned !== true,
+  };
+
+  current[index] = updatedMeta;
+  const next = normalizeAndSortIndex(current);
+  await adapter.set(STORAGE_INDEX_KEY, next);
+
+  return updatedMeta;
 }
 
 /**
@@ -330,10 +551,11 @@ export async function deleteNotebook(id) {
 /**
  * Subscribes to external Chrome `storage.local` updates for Skrudda notebook metadata.
  * Returns an unsubscribe function (no-op outside Chrome extension contexts).
- * @param {(notebooks: Array<{id: string, title: string, createdAt: number, updatedAt: number}>) => void} callback
+ * @param {(notebooks: Array<{id: string, title: string, createdAt: number, updatedAt: number, pinned: boolean}>) => void} callback
+ * @param {{ getSortMode?: () => ('updated' | 'title' | 'created') }} [options={}]
  * @returns {() => void}
  */
-export function onNotebooksChanged(callback) {
+export function onNotebooksChanged(callback, options = {}) {
   if (
     typeof callback !== 'function' ||
     !globalThis.chrome?.storage?.onChanged?.addListener
@@ -344,7 +566,11 @@ export function onNotebooksChanged(callback) {
   const listener = (changes, areaName) => {
     if (areaName !== 'local') return;
     if (!Object.prototype.hasOwnProperty.call(changes, STORAGE_INDEX_KEY)) return;
-    callback(normalizeAndSortIndex(changes[STORAGE_INDEX_KEY]?.newValue));
+    const mode =
+      typeof options?.getSortMode === 'function'
+        ? options.getSortMode()
+        : DEFAULT_SORT_MODE;
+    callback(normalizeAndSortIndex(changes[STORAGE_INDEX_KEY]?.newValue, mode));
   };
 
   globalThis.chrome.storage.onChanged.addListener(listener);

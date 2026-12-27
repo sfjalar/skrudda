@@ -22,18 +22,38 @@ import {
   isEditorDomEmpty,
 } from '../sidepanel/editor.js';
 import {
+  normalizeSearchQuery,
+  hasActiveSearch,
+  getNotebookPreview,
+  matchesNotebookSearch,
+  filterNotebooks,
+  formatSearchCount,
+} from '../sidepanel/search.js';
+import {
   STORAGE_KEY,
   STORAGE_INDEX_KEY,
   STORAGE_BODY_KEY_PREFIX,
+  SORT_PREF_KEY,
+  SORT_MODES,
+  DEFAULT_SORT_MODE,
+  normalizeSortMode,
+  sortNotebooks,
+  getSortMode,
+  setSortMode,
   getNotebookBodyKey,
+  getNotebookBodies,
+  listNotebooksWithBodies,
   setStorageAdapter,
   listNotebooks,
   getNotebook,
   createNotebook,
   updateNotebook,
+  toggleNotebookPin,
   deleteNotebook,
   onNotebooksChanged,
+  onSortModeChanged,
 } from '../sidepanel/storage.js';
+import { ICON_PATHS } from '../sidepanel/icons.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -48,7 +68,7 @@ function readUtf8(...segments) {
 }
 
 function stripCssComments(css) {
-  return css.replace(/\/\*[\s\S]*?\*\//g, '');
+  return css.replace(/\r\n/g, '\n').replace(/\/\*[\s\S]*?\*\//g, '');
 }
 
 function getCssRuleBodies(css, selector) {
@@ -458,25 +478,38 @@ describe('MV3 CSP & HTML/CSS/JS Integrity', () => {
       );
     }
 
+    const editorFocusRules = getCssRuleBodies(
+      stylesCss,
+      '.note-title:focus,\n.editor-surface:focus',
+    );
+    assert.ok(
+      editorFocusRules.length > 0,
+      '.note-title:focus, .editor-surface:focus rule must exist',
+    );
+    assert.ok(
+      editorFocusRules.some((body) => /\boutline\s*:\s*none\b/.test(body)),
+      '.note-title:focus and .editor-surface:focus must suppress default outline',
+    );
+
     const editorFocusVisibleRules = getCssRuleBodies(
       stylesCss,
-      '.note-title:focus-visible,\n.editor-surface:focus-visible',
+      '.note-title[data-keyboard-focus="true"]:focus-visible,\n.editor-surface[data-keyboard-focus="true"]:focus-visible',
     );
     assert.ok(
       editorFocusVisibleRules.length > 0,
-      '.note-title:focus-visible, .editor-surface:focus-visible rule must exist',
+      '.note-title[data-keyboard-focus="true"]:focus-visible, .editor-surface[data-keyboard-focus="true"]:focus-visible rule must exist',
     );
     assert.ok(
-      editorFocusVisibleRules.some((body) => /\boutline\s*:\s*2px\s+solid\s+var\(--primary\)/.test(body)),
-      '.note-title:focus-visible and .editor-surface:focus-visible must define outline: 2px solid var(--primary)',
+      editorFocusVisibleRules.some((body) => /\boutline\s*:\s*2px\s+solid\s+var\(--focus-ring-primary\)/.test(body)),
+      'keyboard-focused editor fields must define outline: 2px solid var(--focus-ring-primary)',
     );
     assert.ok(
       editorFocusVisibleRules.some((body) => /\boutline-offset\s*:\s*4px\b/.test(body)),
-      '.note-title:focus-visible and .editor-surface:focus-visible must define outline-offset: 4px',
+      'keyboard-focused editor fields must define outline-offset: 4px',
     );
     assert.ok(
       editorFocusVisibleRules.some((body) => /\bborder-radius\s*:\s*var\(--radius-sm\)/.test(body)),
-      '.note-title:focus-visible and .editor-surface:focus-visible must define border-radius: var(--radius-sm)',
+      'keyboard-focused editor fields must define border-radius: var(--radius-sm)',
     );
   });
 
@@ -1106,8 +1139,8 @@ describe('storage.js — v2 index/body CRUD, migration, sanitization & sync', ()
 
       assert.equal(received.length, 1);
       assert.deepEqual(received[0], [
-        { id: 'newer', title: 'Nýrri', createdAt: 200, updatedAt: 300 },
-        { id: 'older', title: 'Eldri', createdAt: 100, updatedAt: 100 },
+        { id: 'newer', title: 'Nýrri', createdAt: 200, updatedAt: 300, pinned: false },
+        { id: 'older', title: 'Eldri', createdAt: 100, updatedAt: 100, pinned: false },
       ]);
 
       unsubscribe();
@@ -1120,6 +1153,478 @@ describe('storage.js — v2 index/body CRUD, migration, sanitization & sync', ()
         globalThis.chrome = prevChrome;
       }
     }
+  });
+
+  it('normalizes missing and malformed pinned values to false across v2 and legacy v1 records', async () => {
+    // Legacy v1 migration with valid true, missing, and non-boolean pinned values
+    backingStore.set(STORAGE_KEY, [
+      { id: 'v1-true', title: 'Fest', html: '<p>A</p>', createdAt: 100, updatedAt: 100, pinned: true },
+      { id: 'v1-missing', title: 'Vantar', html: '<p>B</p>', createdAt: 200, updatedAt: 200 },
+      { id: 'v1-str', title: 'Strengur', html: '<p>C</p>', createdAt: 300, updatedAt: 300, pinned: 'true' },
+      { id: 'v1-num', title: 'Tala', html: '<p>D</p>', createdAt: 400, updatedAt: 400, pinned: 1 },
+      { id: 'v1-obj', title: 'Hlutur', html: '<p>E</p>', createdAt: 500, updatedAt: 500, pinned: {} },
+    ]);
+
+    const migrated = await listNotebooks();
+    assert.equal(migrated[0].id, 'v1-true', 'pinned legacy record must sort first after migration');
+    const byId = new Map(migrated.map((nb) => [nb.id, nb]));
+    assert.equal(byId.get('v1-true')?.pinned, true);
+    assert.equal(byId.get('v1-missing')?.pinned, false);
+    assert.equal(byId.get('v1-str')?.pinned, false);
+    assert.equal(byId.get('v1-num')?.pinned, false);
+    assert.equal(byId.get('v1-obj')?.pinned, false);
+
+    // Direct v2 index records with malformed non-boolean pinned values
+    backingStore.set(STORAGE_INDEX_KEY, [
+      { id: 'v2-null', title: 'Null', createdAt: 1, updatedAt: 1, pinned: null },
+      { id: 'v2-zero', title: 'Núll', createdAt: 2, updatedAt: 2, pinned: 0 },
+      { id: 'v2-arr', title: 'Fylki', createdAt: 3, updatedAt: 3, pinned: [] },
+      { id: 'v2-str', title: 'Strengur', createdAt: 4, updatedAt: 4, pinned: 'true' },
+      { id: 'v2-true', title: 'Satt', createdAt: 5, updatedAt: 5, pinned: true },
+    ]);
+
+    const v2List = await listNotebooks();
+    assert.equal(v2List[0].id, 'v2-true');
+    assert.deepEqual(
+      v2List.map((nb) => [nb.id, nb.pinned]),
+      [
+        ['v2-true', true],
+        ['v2-str', false],
+        ['v2-arr', false],
+        ['v2-zero', false],
+        ['v2-null', false],
+      ],
+    );
+  });
+
+  it('toggles pinned state without modifying title, html, createdAt, or bumping updatedAt', async () => {
+    let sanitizeCalls = 0;
+    const readKeys = [];
+    const writtenKeys = [];
+
+    setStorageAdapter({
+      async get(key) {
+        readKeys.push(key);
+        return backingStore.get(key);
+      },
+      async set(key, value) {
+        writtenKeys.push(key);
+        backingStore.set(key, structuredClone(value));
+      },
+      async remove(key) {
+        backingStore.delete(key);
+      },
+      sanitize(html) {
+        sanitizeCalls += 1;
+        return sanitizeHtml(html);
+      },
+    });
+
+    backingStore.set(STORAGE_INDEX_KEY, [
+      { id: 'pin-target', title: 'Upprunalegur', createdAt: 1000, updatedAt: 2000, pinned: false },
+    ]);
+    backingStore.set(getNotebookBodyKey('pin-target'), '<p>Óbreytt efni</p>');
+
+    readKeys.length = 0;
+    writtenKeys.length = 0;
+    sanitizeCalls = 0;
+
+    const pinned = await toggleNotebookPin('pin-target');
+    assert.deepEqual(pinned, {
+      id: 'pin-target',
+      title: 'Upprunalegur',
+      createdAt: 1000,
+      updatedAt: 2000,
+      pinned: true,
+    });
+    assert.equal(sanitizeCalls, 0, 'toggleNotebookPin must not invoke sanitizeHtml');
+    assert.equal(
+      readKeys.includes(getNotebookBodyKey('pin-target')),
+      false,
+      'toggleNotebookPin must not read body key',
+    );
+    assert.deepEqual(writtenKeys, [STORAGE_INDEX_KEY], 'toggleNotebookPin must only write index key');
+    assert.equal(backingStore.get(getNotebookBodyKey('pin-target')), '<p>Óbreytt efni</p>');
+
+    const unpinned = await toggleNotebookPin('pin-target');
+    assert.deepEqual(unpinned, {
+      id: 'pin-target',
+      title: 'Upprunalegur',
+      createdAt: 1000,
+      updatedAt: 2000,
+      pinned: false,
+    });
+    assert.equal(await toggleNotebookPin('missing-id'), null);
+
+    // updateNotebook with only { pinned } must also preserve updatedAt and body
+    writtenKeys.length = 0;
+    const patched = await updateNotebook('pin-target', { pinned: true });
+    assert.deepEqual(patched, {
+      id: 'pin-target',
+      title: 'Upprunalegur',
+      html: '<p>Óbreytt efni</p>',
+      createdAt: 1000,
+      updatedAt: 2000,
+      pinned: true,
+    });
+    assert.deepEqual(writtenKeys, [STORAGE_INDEX_KEY], 'pinned-only updateNotebook must not rewrite body key');
+  });
+
+  it('sorts pinned notebooks first across updated, Icelandic title, and created comparators', () => {
+    const sample = [
+      { id: 'u-untitled', title: '', createdAt: 100, updatedAt: 900, pinned: false },
+      { id: 'u-orn', title: 'Örn', createdAt: 200, updatedAt: 800, pinned: false },
+      { id: 'u-th', title: 'Þór', createdAt: 300, updatedAt: 700, pinned: false },
+      { id: 'u-ae', title: 'Ægir', createdAt: 400, updatedAt: 600, pinned: false },
+      { id: 'u-d', title: 'Dýr', createdAt: 500, updatedAt: 500, pinned: false },
+      { id: 'u-eth', title: 'Ðór', createdAt: 600, updatedAt: 400, pinned: false },
+      { id: 'p-arni', title: 'Árni', createdAt: 150, updatedAt: 150, pinned: true },
+      { id: 'p-arnar', title: 'Arnar', createdAt: 250, updatedAt: 100, pinned: true },
+      { id: 'p-untitled', title: '', createdAt: 350, updatedAt: 50, pinned: true },
+    ];
+
+    // Recently updated (default): pinned first by updatedAt desc, then unpinned by updatedAt desc
+    assert.deepEqual(
+      sortNotebooks(sample, SORT_MODES.UPDATED).map((nb) => nb.id),
+      [
+        'p-arni',
+        'p-arnar',
+        'p-untitled',
+        'u-untitled',
+        'u-orn',
+        'u-th',
+        'u-ae',
+        'u-d',
+        'u-eth',
+      ],
+    );
+
+    // Icelandic alphabetical: pinned first (A < Á, untitled last), then unpinned (D < Ð < Þ < Æ < Ö, untitled last)
+    assert.deepEqual(
+      sortNotebooks(sample, SORT_MODES.TITLE).map((nb) => nb.id),
+      [
+        'p-arnar',
+        'p-arni',
+        'p-untitled',
+        'u-d',
+        'u-eth',
+        'u-th',
+        'u-ae',
+        'u-orn',
+        'u-untitled',
+      ],
+    );
+
+    // Newest created: pinned first by createdAt desc, then unpinned by createdAt desc
+    assert.deepEqual(
+      sortNotebooks(sample, SORT_MODES.CREATED).map((nb) => nb.id),
+      [
+        'p-untitled',
+        'p-arnar',
+        'p-arni',
+        'u-eth',
+        'u-d',
+        'u-ae',
+        'u-th',
+        'u-orn',
+        'u-untitled',
+      ],
+    );
+
+    // Original input array must not be mutated
+    assert.equal(sample[0].id, 'u-untitled');
+  });
+
+  it('persists sort mode preference and applies it in listNotebooks()', async () => {
+    assert.equal(normalizeSortMode('invalid'), DEFAULT_SORT_MODE);
+    assert.equal(normalizeSortMode(null), DEFAULT_SORT_MODE);
+    assert.equal(normalizeSortMode('title'), SORT_MODES.TITLE);
+    assert.equal(await getSortMode(), SORT_MODES.UPDATED);
+
+    backingStore.set(SORT_PREF_KEY, 'not-a-valid-mode');
+    assert.equal(await getSortMode(), SORT_MODES.UPDATED);
+
+    backingStore.set(STORAGE_INDEX_KEY, [
+      { id: 'older-z', title: 'Öld', createdAt: 100, updatedAt: 500, pinned: false },
+      { id: 'newer-a', title: 'Almanak', createdAt: 300, updatedAt: 200, pinned: false },
+      { id: 'pinned-b', title: 'Bók', createdAt: 50, updatedAt: 50, pinned: true },
+    ]);
+
+    assert.equal(await setSortMode(SORT_MODES.TITLE), SORT_MODES.TITLE);
+    assert.equal(backingStore.get(SORT_PREF_KEY), SORT_MODES.TITLE);
+    assert.equal(await getSortMode(), SORT_MODES.TITLE);
+    assert.deepEqual(
+      (await listNotebooks()).map((nb) => nb.id),
+      ['pinned-b', 'newer-a', 'older-z'],
+    );
+
+    assert.equal(await setSortMode(SORT_MODES.CREATED), SORT_MODES.CREATED);
+    assert.deepEqual(
+      (await listNotebooks()).map((nb) => nb.id),
+      ['pinned-b', 'newer-a', 'older-z'],
+    );
+
+    assert.equal(await setSortMode('bogus'), SORT_MODES.UPDATED);
+    assert.equal(backingStore.get(SORT_PREF_KEY), SORT_MODES.UPDATED);
+    assert.deepEqual(
+      (await listNotebooks()).map((nb) => nb.id),
+      ['pinned-b', 'older-z', 'newer-a'],
+    );
+  });
+
+  it('onNotebooksChanged applies active sort mode with pinned-first invariant and onSortModeChanged syncs sort key', () => {
+    const listeners = new Set();
+    const prevChrome = globalThis.chrome;
+    globalThis.chrome = {
+      storage: {
+        onChanged: {
+          addListener(fn) {
+            listeners.add(fn);
+          },
+          removeListener(fn) {
+            listeners.delete(fn);
+          },
+        },
+      },
+    };
+
+    try {
+      let activeSort = SORT_MODES.TITLE;
+      const notebookUpdates = [];
+      const sortUpdates = [];
+
+      const unsubNotebooks = onNotebooksChanged(
+        (list) => notebookUpdates.push(list),
+        { getSortMode: () => activeSort },
+      );
+      const unsubSort = onSortModeChanged((mode) => {
+        activeSort = mode;
+        sortUpdates.push(mode);
+      });
+
+      const emit = (changes, areaName = 'local') => {
+        for (const fn of listeners) {
+          fn(changes, areaName);
+        }
+      };
+
+      emit({
+        [STORAGE_INDEX_KEY]: {
+          newValue: [
+            { id: 'unpinned-z', title: 'Örn', createdAt: 100, updatedAt: 900, pinned: false },
+            { id: 'unpinned-a', title: 'Árni', createdAt: 200, updatedAt: 100, pinned: false },
+            { id: 'pinned-b', title: 'Bók', createdAt: 50, updatedAt: 50, pinned: true },
+          ],
+        },
+      });
+
+      assert.equal(notebookUpdates.length, 1);
+      assert.deepEqual(
+        notebookUpdates[0].map((nb) => nb.id),
+        ['pinned-b', 'unpinned-a', 'unpinned-z'],
+      );
+
+      // Ignore sync area sort changes, apply local sort changes
+      emit({ [SORT_PREF_KEY]: { newValue: 'created' } }, 'sync');
+      assert.equal(sortUpdates.length, 0);
+
+      emit({ [SORT_PREF_KEY]: { newValue: 'created' } }, 'local');
+      emit({ [SORT_PREF_KEY]: { newValue: 'unknown' } }, 'local');
+      assert.deepEqual(sortUpdates, ['created', 'updated']);
+
+      unsubNotebooks();
+      unsubSort();
+      emit({ [SORT_PREF_KEY]: { newValue: 'title' } }, 'local');
+      assert.equal(sortUpdates.length, 2, 'unsubscribed sort listener must not fire');
+    } finally {
+      if (prevChrome === undefined) {
+        delete globalThis.chrome;
+      } else {
+        globalThis.chrome = prevChrome;
+      }
+    }
+  });
+
+  it('overview HTML and icons.js expose accessible sort controls and pin/sort SVG paths', () => {
+    for (const iconName of ['push_pin', 'push_pin_outline', 'sort', 'expand_more', 'search', 'search_off']) {
+      assert.equal(typeof ICON_PATHS[iconName], 'string', `ICON_PATHS must define ${iconName}`);
+      assert.ok(ICON_PATHS[iconName].length > 10, `ICON_PATHS.${iconName} must contain a valid SVG path`);
+    }
+
+    const html = readUtf8('sidepanel', 'index.html');
+    assert.match(html, /<label\s+for="sort-select"[^>]*>[^<]+<\/label>/, 'index.html must label #sort-select');
+    assert.match(html, /<select\b[^>]*\bid="sort-select"/, 'index.html must define #sort-select');
+    assert.match(html, /<option\s+value="updated">Nýlega uppfært<\/option>/);
+    assert.match(html, /<option\s+value="title">Stafrófsröð<\/option>/);
+    assert.match(html, /<option\s+value="created">Nýjast fyrst<\/option>/);
+
+    assert.match(html, /<search\b/, 'index.html must wrap overview search in a <search> landmark');
+    assert.match(html, /<label\s+for="notebook-search"[^>]*>[^<]+<\/label>/, 'index.html must label #notebook-search');
+    assert.match(html, /placeholder="Leita í minnisbókum\.\.\."/, 'index.html must set Icelandic search placeholder');
+    assert.match(html, /\bid="notebook-search-clear"/, 'index.html must define #notebook-search-clear');
+    assert.match(html, /\bid="search-empty-state"/, 'index.html must define #search-empty-state');
+    assert.match(html, /\bid="clear-search-btn"/, 'index.html must define #clear-search-btn');
+
+    const stylesCss = readUtf8('sidepanel', 'styles.css');
+    const previewRules = getCssRuleBodies(stylesCss, '.notebook-card-preview');
+    assert.ok(previewRules.length > 0, '.notebook-card-preview rule must exist');
+    assert.ok(
+      previewRules.some((body) => /(?:^|[;\s])margin\s*:\s*0(?:\s*;|$)/.test(body)),
+      '.notebook-card-preview must declare margin: 0',
+    );
+    assert.ok(
+      previewRules.some((body) => /-webkit-line-clamp\s*:\s*1\b/.test(body)),
+      '.notebook-card-preview must declare -webkit-line-clamp: 1',
+    );
+    assert.ok(
+      previewRules.some((body) => /\boverflow\s*:\s*hidden\b/.test(body)),
+      '.notebook-card-preview must declare overflow: hidden',
+    );
+  });
+
+  it('getNotebookBodies and listNotebooksWithBodies hydrate bodies via get fallback and getMany batch path', async () => {
+    backingStore.set(STORAGE_INDEX_KEY, [
+      { id: 'nb-a', title: 'Eldri', createdAt: 100, updatedAt: 100, pinned: false },
+      { id: 'nb-b', title: 'Nýrri', createdAt: 200, updatedAt: 300, pinned: false },
+      { id: 'nb-c', title: 'Tóm', createdAt: 150, updatedAt: 150, pinned: false },
+    ]);
+    backingStore.set(getNotebookBodyKey('nb-a'), '<p>Texti A</p>');
+    backingStore.set(getNotebookBodyKey('nb-b'), '<p>Texti B</p>');
+    backingStore.set(getNotebookBodyKey('nb-c'), { invalid: true });
+
+    // Default adapter without getMany
+    const bodies = await getNotebookBodies(['nb-a', 'nb-b', 'nb-c', 'nb-a', '', null]);
+    assert.equal(bodies.size, 3);
+    assert.equal(bodies.get('nb-a'), '<p>Texti A</p>');
+    assert.equal(bodies.get('nb-b'), '<p>Texti B</p>');
+    assert.equal(bodies.get('nb-c'), '');
+
+    const hydrated = await listNotebooksWithBodies(SORT_MODES.UPDATED);
+    assert.deepEqual(
+      hydrated.map((nb) => [nb.id, nb.html]),
+      [
+        ['nb-b', '<p>Texti B</p>'],
+        ['nb-c', ''],
+        ['nb-a', '<p>Texti A</p>'],
+      ],
+    );
+
+    // Adapter with batched getMany
+    let getManyKeys = null;
+    let sanitizeCalls = 0;
+    setStorageAdapter({
+      async get(key) {
+        return backingStore.get(key);
+      },
+      async getMany(keys) {
+        getManyKeys = [...keys];
+        const out = {};
+        for (const key of keys) {
+          if (backingStore.has(key)) {
+            out[key] = backingStore.get(key);
+          }
+        }
+        return out;
+      },
+      async set(key, value) {
+        backingStore.set(key, structuredClone(value));
+      },
+      sanitize(html) {
+        sanitizeCalls += 1;
+        return sanitizeHtml(html);
+      },
+    });
+
+    const batchHydrated = await listNotebooksWithBodies(SORT_MODES.TITLE);
+    assert.deepEqual(getManyKeys, [
+      getNotebookBodyKey('nb-a'),
+      getNotebookBodyKey('nb-b'),
+      getNotebookBodyKey('nb-c'),
+    ]);
+    assert.equal(sanitizeCalls, 0, 'body hydration must not call sanitizeHtml directly');
+    assert.deepEqual(
+      batchHydrated.map((nb) => [nb.id, nb.html]),
+      [
+        ['nb-a', '<p>Texti A</p>'],
+        ['nb-b', '<p>Texti B</p>'],
+        ['nb-c', ''],
+      ],
+    );
+
+    // Empty inputs
+    assert.equal((await getNotebookBodies([])).size, 0);
+    assert.equal((await getNotebookBodies(['', '   '])).size, 0);
+  });
+});
+
+// =============================================================================
+// 5b. Unit Tests — sidepanel/search.js
+// =============================================================================
+
+describe('search.js — overview filtering, preview extraction & count formatting', () => {
+  it('normalizeSearchQuery and hasActiveSearch normalize whitespace, invisible chars, and Icelandic case', () => {
+    assert.equal(normalizeSearchQuery(null), '');
+    assert.equal(normalizeSearchQuery(undefined), '');
+    assert.equal(normalizeSearchQuery('   \n\t\u200B\uFEFF  '), '');
+    assert.equal(normalizeSearchQuery('  ÁÐÞÆÖ   Bók\nlisti  '), 'áðþæö bók listi');
+    assert.equal(hasActiveSearch(''), false);
+    assert.equal(hasActiveSearch('   \u200B  '), false);
+    assert.equal(hasActiveSearch('Áætlun'), true);
+  });
+
+  it('getNotebookPreview collapses rich HTML into a single clean line and returns empty string for empty bodies', () => {
+    assert.equal(getNotebookPreview(''), '');
+    assert.equal(getNotebookPreview(null), '');
+    assert.equal(getNotebookPreview('<p><br></p>'), '');
+    assert.equal(getNotebookPreview('<p>&nbsp;\u200B\uFEFF  </p>'), '');
+    assert.equal(
+      getNotebookPreview('<script>alert(1)</script><h2>Kafli 1</h2><p>Fyrsta\n  lína &amp; <strong>önnur</strong></p><ul><li>Atriði</li></ul>'),
+      'Kafli 1 Fyrsta lína & önnur • Atriði',
+    );
+  });
+
+  it('filterNotebooks filters case-insensitively across title and body plain text while preserving order', () => {
+    const sample = [
+      { id: '1', title: 'Endurbætur á eldhúsi', html: '<p>Mælingar á skápum</p>', pinned: true },
+      { id: '2', title: 'Bókaklúbbur', html: '<h2>Næsta bók</h2><p>Sjálfstætt fólk</p>', pinned: false },
+      { id: '3', title: '', html: '<p><strong>Innkaup</strong>\n<mark class="note-highlight">mjólk</mark> og brauð</p>', pinned: false },
+      { id: '4', title: '', html: '<p><br></p>', pinned: false },
+      { id: '5', title: 'Þriðjudagsfundur', html: '<p>ÁÆTLUN fyrir verkefni</p>', pinned: false },
+    ];
+
+    // Empty / whitespace query returns shallow copy in original order
+    const allCopy = filterNotebooks(sample, '   ');
+    assert.notEqual(allCopy, sample);
+    assert.deepEqual(allCopy.map((nb) => nb.id), ['1', '2', '3', '4', '5']);
+
+    // Case-insensitive Icelandic title match
+    assert.deepEqual(filterNotebooks(sample, 'þriðju').map((nb) => nb.id), ['5']);
+
+    // Case-insensitive Icelandic body match (including across tags/newlines)
+    assert.deepEqual(filterNotebooks(sample, 'sjálfstætt').map((nb) => nb.id), ['2']);
+    assert.deepEqual(filterNotebooks(sample, 'áætlun').map((nb) => nb.id), ['5']);
+    assert.deepEqual(filterNotebooks(sample, 'innkaup mjólk').map((nb) => nb.id), ['3']);
+
+    // Must NOT match raw HTML tag names or class attributes
+    assert.deepEqual(filterNotebooks(sample, 'note-highlight'), []);
+    assert.deepEqual(filterNotebooks(sample, 'strong'), []);
+
+    // Must NOT match placeholder "Án titils" on untitled empty notebooks
+    assert.deepEqual(filterNotebooks(sample, 'án titils'), []);
+
+    // Non-array safety and direct matchesNotebookSearch check
+    assert.deepEqual(filterNotebooks(null, 'test'), []);
+    assert.equal(matchesNotebookSearch(null, 'test'), false);
+    assert.equal(matchesNotebookSearch(sample[0], ''), true);
+    assert.equal(sample.length, 5);
+  });
+
+  it('formatSearchCount formats Icelandic match counts and clamps invalid values', () => {
+    assert.equal(formatSearchCount(3, 6), '3 af 6');
+    assert.equal(formatSearchCount(0, 6), '0 af 6');
+    assert.equal(formatSearchCount(1, 1), '1 af 1');
+    assert.equal(formatSearchCount(-2, Number.NaN), '0 af 0');
+    assert.equal(formatSearchCount(2.9, 5.7), '2 af 5');
   });
 });
 
@@ -2641,6 +3146,55 @@ describe('editor.js — toolbar state coalescing, visibility gating, and diffing
       assert.equal(h.counts.rafScheduled, 0);
       assert.equal(h.counts.queryCommandState, 0);
     } finally {
+      h.restoreGlobals();
+    }
+  });
+
+  it('sets data-keyboard-focus only on Tab-triggered focus and clears it on input, pointerdown, and blur', () => {
+    const h = createMockDomHarness();
+    try {
+      // Tab -> focus on editorEl sets data-keyboard-focus="true"
+      h.mockDocument.dispatchEvent('keydown', { key: 'Tab' });
+      h.editorEl.dispatchEvent('focus');
+      assert.equal(h.editorEl.dataset.keyboardFocus, 'true');
+
+      // Typing clears it immediately
+      h.editorEl.dispatchEvent('input');
+      assert.equal(h.editorEl.dataset.keyboardFocus, undefined);
+
+      // Tab -> focus -> pointerdown clears it
+      h.mockDocument.dispatchEvent('keydown', { key: 'Tab' });
+      h.editorEl.dispatchEvent('focus');
+      assert.equal(h.editorEl.dataset.keyboardFocus, 'true');
+      h.editorEl.dispatchEvent('pointerdown');
+      assert.equal(h.editorEl.dataset.keyboardFocus, undefined);
+
+      // Tab -> focus on titleEl -> blur clears it
+      h.mockDocument.dispatchEvent('keydown', { key: 'Tab' });
+      h.titleEl.dispatchEvent('focus');
+      assert.equal(h.titleEl.dataset.keyboardFocus, 'true');
+      h.titleEl.dispatchEvent('blur');
+      assert.equal(h.titleEl.dataset.keyboardFocus, undefined);
+
+      // Tab -> pointerdown -> focus leaves it unset
+      h.mockDocument.dispatchEvent('keydown', { key: 'Tab' });
+      h.mockDocument.dispatchEvent('pointerdown');
+      h.editorEl.dispatchEvent('focus');
+      assert.equal(h.editorEl.dataset.keyboardFocus, undefined);
+
+      // Focus without prior Tab keydown leaves it unset
+      h.mockDocument.dispatchEvent('keydown', { key: 'Enter' });
+      h.titleEl.dispatchEvent('focus');
+      assert.equal(h.titleEl.dataset.keyboardFocus, undefined);
+
+      // Tab -> focus on titleEl -> input clears it
+      h.mockDocument.dispatchEvent('keydown', { key: 'Tab' });
+      h.titleEl.dispatchEvent('focus');
+      assert.equal(h.titleEl.dataset.keyboardFocus, 'true');
+      h.titleEl.dispatchEvent('input');
+      assert.equal(h.titleEl.dataset.keyboardFocus, undefined);
+    } finally {
+      h.controller.destroy();
       h.restoreGlobals();
     }
   });

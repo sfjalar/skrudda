@@ -450,6 +450,22 @@ export function createEditorController({
   let toolbarUpdateFrameId = null;
   let toolbarUpdateTimerId = null;
   let isDestroyed = false;
+  let pendingTabFocus = false;
+
+  function clearKeyboardFocus(el) {
+    if (el?.dataset?.keyboardFocus) {
+      delete el.dataset.keyboardFocus;
+    }
+  }
+
+  function handleEditableFocus(el) {
+    if (pendingTabFocus) {
+      el.dataset.keyboardFocus = 'true';
+      pendingTabFocus = false;
+    } else {
+      clearKeyboardFocus(el);
+    }
+  }
 
   let lastHeadingLabel = headingBtnLabel ? headingBtnLabel.textContent : null;
   const lastHeadingMenuChecked = new Map(
@@ -1416,6 +1432,7 @@ export function createEditorController({
   });
 
   addListener(titleEl, 'input', () => {
+    clearKeyboardFocus(titleEl);
     const rawText = titleEl.textContent || '';
     if (rawText === '' && titleEl.innerHTML !== '') {
       titleEl.innerHTML = '';
@@ -1425,7 +1442,17 @@ export function createEditorController({
   });
 
   addListener(titleEl, 'focus', () => {
+    handleEditableFocus(titleEl);
     updateToolbarState();
+  });
+
+  addListener(titleEl, 'blur', () => {
+    clearKeyboardFocus(titleEl);
+  });
+
+  addListener(titleEl, 'pointerdown', () => {
+    pendingTabFocus = false;
+    clearKeyboardFocus(titleEl);
   });
 
   // Editor body events
@@ -1630,6 +1657,7 @@ export function createEditorController({
   });
 
   addListener(editorEl, 'input', () => {
+    clearKeyboardFocus(editorEl);
     cleanupZeroWidthSpaces();
     if (tryConvertMarkdownHeading()) {
       return;
@@ -1645,6 +1673,27 @@ export function createEditorController({
     scheduleHistoryCommit();
     onChange?.();
   });
+
+  addListener(editorEl, 'focus', () => {
+    handleEditableFocus(editorEl);
+  });
+
+  addListener(editorEl, 'blur', () => {
+    clearKeyboardFocus(editorEl);
+  });
+
+  addListener(editorEl, 'pointerdown', () => {
+    pendingTabFocus = false;
+    clearKeyboardFocus(editorEl);
+  });
+
+  addListener(document, 'keydown', (e) => {
+    pendingTabFocus = e.key === 'Tab';
+  }, true);
+
+  addListener(document, 'pointerdown', () => {
+    pendingTabFocus = false;
+  }, true);
 
   addListener(editorEl, 'keyup', () => {
     scheduleToolbarStateUpdate();
@@ -1677,6 +1726,9 @@ export function createEditorController({
       clearHistoryTimer();
       hasPendingInput = false;
       hasPendingZwsp = false;
+      pendingTabFocus = false;
+      clearKeyboardFocus(titleEl);
+      clearKeyboardFocus(editorEl);
       titleEl.textContent = notebook?.title || '';
       const cleanHtml = sanitize(notebook?.html || '');
       editorEl.innerHTML = isEditorHtmlEmpty(cleanHtml) ? '' : cleanHtml;
@@ -1693,12 +1745,14 @@ export function createEditorController({
     },
 
     focusTitle() {
+      pendingTabFocus = false;
       titleEl.focus();
       placeCaretAtEnd(titleEl);
       updateToolbarState();
     },
 
     focusBody() {
+      pendingTabFocus = false;
       editorEl.focus();
       placeCaretAtEnd(editorEl);
       updateToolbarState();
