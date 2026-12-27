@@ -8,8 +8,28 @@ import { createHistoryStack } from './history.js';
 
 const ZERO_WIDTH_SPACE = '\u200B';
 const HISTORY_DEBOUNCE_MS = 400;
+const VISIBLE_CHAR_RE = /[^\u200B\uFEFF\u00A0\s]/;
 const INLINE_SHELL_TAGS = new Set(['B', 'STRONG', 'I', 'EM', 'S', 'STRIKE', 'DEL', 'MARK']);
 const HEADING_TAGS = new Set(['H1', 'H2', 'H3']);
+
+export function isEditorDomEmpty(rootEl) {
+  if (!rootEl) return true;
+  const doc = rootEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  const showText = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_TEXT : 4;
+  if (doc && typeof doc.createTreeWalker === 'function') {
+    const walker = doc.createTreeWalker(rootEl, showText);
+    let node = walker.nextNode();
+    while (node) {
+      const value = node.nodeValue || '';
+      if (value && VISIBLE_CHAR_RE.test(value)) {
+        return false;
+      }
+      node = walker.nextNode();
+    }
+    return true;
+  }
+  return !VISIBLE_CHAR_RE.test(rootEl.textContent || '');
+}
 
 function escapeHtml(text) {
   return String(text)
@@ -403,7 +423,14 @@ function restoreSelectionState(titleEl, editorEl, selection) {
   placeCaretAtEnd(targetEl);
 }
 
-export function createEditorController({ titleEl, editorEl, toolbarButtons, headingMenuEl, onChange }) {
+export function createEditorController({
+  titleEl,
+  editorEl,
+  toolbarButtons,
+  headingMenuEl,
+  onChange,
+  sanitize = sanitizeHtml,
+}) {
   const buttons = normalizeButtons(toolbarButtons);
   const headingBtn = buttons.find((btn) => btn.dataset?.command === 'heading') || null;
   const headingBtnLabel = headingBtn?.querySelector('#heading-btn-label, .heading-btn-label') || null;
@@ -417,6 +444,8 @@ export function createEditorController({ titleEl, editorEl, toolbarButtons, head
   const history = createHistoryStack({ maxEntries: 100 });
   let historyTimer = null;
   let isApplyingHistory = false;
+  let hasPendingInput = false;
+  let hasPendingZwsp = false;
   let internalDrag = null;
   let toolbarUpdateFrameId = null;
   let toolbarUpdateTimerId = null;
@@ -438,10 +467,18 @@ export function createEditorController({ titleEl, editorEl, toolbarButtons, head
       return !cmd || cmd === 'undo' || cmd === 'redo' || lastButtonPressed.get(btn) === 'false';
     });
 
+  function getCleanBodyHtml() {
+    if (isEditorDomEmpty(editorEl)) {
+      return '';
+    }
+    const rawHtml = editorEl.innerHTML.replace(/\u200B/g, '');
+    const cleanHtml = sanitize(rawHtml);
+    return isEditorHtmlEmpty(cleanHtml) ? '' : cleanHtml;
+  }
+
   function getHistoryEntry() {
     const title = (titleEl.textContent || '').replace(/\r?\n/g, ' ');
-    const rawHtml = editorEl.innerHTML.replace(/\u200B/g, '');
-    const html = isEditorHtmlEmpty(rawHtml) ? '' : sanitizeHtml(rawHtml);
+    const html = getCleanBodyHtml();
     return {
       title,
       html,
@@ -475,17 +512,19 @@ export function createEditorController({ titleEl, editorEl, toolbarButtons, head
     if (isApplyingHistory) return;
     clearHistoryTimer();
     history.push(getHistoryEntry());
+    hasPendingInput = false;
     updateHistoryButtons(false);
   }
 
   function scheduleHistoryCommit() {
     if (isApplyingHistory) return;
     clearHistoryTimer();
-    const liveChanged = hasUncommittedChanges(getHistoryEntry());
-    updateHistoryButtons(liveChanged);
+    hasPendingInput = true;
+    updateHistoryButtons(true);
     historyTimer = setTimeout(() => {
       historyTimer = null;
       history.push(getHistoryEntry());
+      hasPendingInput = false;
       updateHistoryButtons(false);
     }, HISTORY_DEBOUNCE_MS);
   }
@@ -494,6 +533,8 @@ export function createEditorController({ titleEl, editorEl, toolbarButtons, head
     if (!entry) return;
     isApplyingHistory = true;
     clearHistoryTimer();
+    hasPendingInput = false;
+    hasPendingZwsp = false;
 
     try {
       titleEl.textContent = entry.title || '';
@@ -510,6 +551,7 @@ export function createEditorController({ titleEl, editorEl, toolbarButtons, head
 
   function undo() {
     clearHistoryTimer();
+    hasPendingInput = false;
     const live = getHistoryEntry();
     if (hasUncommittedChanges(live)) {
       history.push(live);
@@ -524,6 +566,13 @@ export function createEditorController({ titleEl, editorEl, toolbarButtons, head
 
   function redo() {
     clearHistoryTimer();
+    if (hasPendingInput) {
+      hasPendingInput = false;
+      const live = getHistoryEntry();
+      if (hasUncommittedChanges(live)) {
+        history.push(live);
+      }
+    }
     const next = history.redo();
     if (next) {
       applyHistoryEntry(next);
@@ -558,33 +607,44 @@ export function createEditorController({ titleEl, editorEl, toolbarButtons, head
   }
 
   function syncEmptyState() {
-    const empty = isEditorHtmlEmpty(editorEl.innerHTML);
+    const empty = isEditorDomEmpty(editorEl);
     editorEl.dataset.empty = empty ? 'true' : 'false';
     return empty;
   }
 
   function cleanupZeroWidthSpaces() {
+    if (!hasPendingZwsp) return;
+
     const walker = document.createTreeWalker(editorEl, NodeFilter.SHOW_TEXT);
     const sel = document.getSelection();
     const hasSelection = sel && sel.rangeCount > 0 && isSelectionInside(editorEl);
     let anchorNode = hasSelection ? sel.anchorNode : null;
     let anchorOffset = hasSelection ? sel.anchorOffset : 0;
     let adjusted = false;
+    let remainingZwsp = false;
 
     let node = walker.nextNode();
     while (node) {
       const value = node.nodeValue || '';
-      if (value.includes(ZERO_WIDTH_SPACE) && value.length > 1) {
-        const idx = value.indexOf(ZERO_WIDTH_SPACE);
-        const cleaned = value.replace(/\u200B/g, '');
-        if (node === anchorNode && anchorOffset > idx) {
-          const removedBefore = (value.slice(0, anchorOffset).match(/\u200B/g) || []).length;
-          anchorOffset = Math.max(0, anchorOffset - removedBefore);
-          adjusted = true;
+      if (value.includes(ZERO_WIDTH_SPACE)) {
+        if (value.length > 1) {
+          const idx = value.indexOf(ZERO_WIDTH_SPACE);
+          const cleaned = value.replace(/\u200B/g, '');
+          if (node === anchorNode && anchorOffset > idx) {
+            const removedBefore = (value.slice(0, anchorOffset).match(/\u200B/g) || []).length;
+            anchorOffset = Math.max(0, anchorOffset - removedBefore);
+            adjusted = true;
+          }
+          node.nodeValue = cleaned;
+        } else {
+          remainingZwsp = true;
         }
-        node.nodeValue = cleaned;
       }
       node = walker.nextNode();
+    }
+
+    if (!remainingZwsp) {
+      hasPendingZwsp = false;
     }
 
     if (adjusted && sel && anchorNode && anchorNode.isConnected) {
@@ -1039,6 +1099,7 @@ export function createEditorController({ titleEl, editorEl, toolbarButtons, head
       const zwspNode = document.createTextNode(ZERO_WIDTH_SPACE);
       mark.appendChild(zwspNode);
       range.insertNode(mark);
+      hasPendingZwsp = true;
 
       const nextRange = document.createRange();
       nextRange.setStart(zwspNode, 1);
@@ -1614,8 +1675,10 @@ export function createEditorController({ titleEl, editorEl, toolbarButtons, head
     load(notebook) {
       closeMenus();
       clearHistoryTimer();
+      hasPendingInput = false;
+      hasPendingZwsp = false;
       titleEl.textContent = notebook?.title || '';
-      const cleanHtml = sanitizeHtml(notebook?.html || '');
+      const cleanHtml = sanitize(notebook?.html || '');
       editorEl.innerHTML = isEditorHtmlEmpty(cleanHtml) ? '' : cleanHtml;
       syncEmptyState();
       history.reset(getHistoryEntry());
@@ -1625,9 +1688,8 @@ export function createEditorController({ titleEl, editorEl, toolbarButtons, head
 
     getSnapshot() {
       const title = (titleEl.textContent || '').replace(/\r?\n/g, ' ').trim();
-      const rawHtml = editorEl.innerHTML.replace(/\u200B/g, '');
-      const cleanHtml = isEditorHtmlEmpty(rawHtml) ? '' : sanitizeHtml(rawHtml);
-      return { title, html: cleanHtml };
+      const html = getCleanBodyHtml();
+      return { title, html };
     },
 
     focusTitle() {
@@ -1658,6 +1720,8 @@ export function createEditorController({ titleEl, editorEl, toolbarButtons, head
       isDestroyed = true;
       cancelScheduledToolbarStateUpdate();
       clearHistoryTimer();
+      hasPendingInput = false;
+      hasPendingZwsp = false;
       closeMenus();
       for (const fn of cleanupFns.splice(0)) {
         fn();
