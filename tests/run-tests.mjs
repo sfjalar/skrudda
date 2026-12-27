@@ -18,6 +18,8 @@ import { createHistoryStack } from '../sidepanel/history.js';
 import {
   extractCleanHtmlFromDataTransfer,
   extractSingleLineTextFromDataTransfer,
+  isEditorDomEmpty,
+  createEditorController,
 } from '../sidepanel/editor.js';
 import {
   STORAGE_KEY,
@@ -1188,5 +1190,729 @@ describe('editor.js — drag-and-drop / clipboard transfer sanitization', () => 
       false,
       'editor.js must not intercept dragover so Chrome preserves the live drop caret',
     );
+  });
+});
+
+// =============================================================================
+// 8. Unit Tests — sidepanel/editor.js (deferred history, DOM empty, ZWSP guard)
+// =============================================================================
+
+describe('editor.js — deferred history snapshotting, isEditorDomEmpty, and ZWSP guard', () => {
+  const ELEMENT_NODE = 1;
+  const TEXT_NODE = 3;
+
+  function createMockDomEnv() {
+    const stats = {
+      treeWalkerCalls: 0,
+      treeWalkerNextNodeCalls: 0,
+      createRangeCalls: 0,
+      innerHtmlReads: 0,
+    };
+
+    class MockNode {
+      constructor(nodeType) {
+        this.nodeType = nodeType;
+        this.parentNode = null;
+        this.parentElement = null;
+        this.childNodes = [];
+        this.isConnected = true;
+      }
+
+      get firstChild() {
+        return this.childNodes[0] || null;
+      }
+
+      get lastChild() {
+        return this.childNodes[this.childNodes.length - 1] || null;
+      }
+
+      get nextSibling() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.childNodes.indexOf(this);
+        return idx >= 0 ? this.parentNode.childNodes[idx + 1] || null : null;
+      }
+
+      get previousSibling() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.childNodes.indexOf(this);
+        return idx > 0 ? this.parentNode.childNodes[idx - 1] || null : null;
+      }
+
+      appendChild(child) {
+        if (child.parentNode) {
+          const idx = child.parentNode.childNodes.indexOf(child);
+          if (idx >= 0) child.parentNode.childNodes.splice(idx, 1);
+        }
+        child.parentNode = this;
+        child.parentElement = this.nodeType === ELEMENT_NODE ? this : null;
+        child.isConnected = this.isConnected;
+        this.childNodes.push(child);
+        return child;
+      }
+
+      insertBefore(child, refNode) {
+        if (child.parentNode) {
+          const idx = child.parentNode.childNodes.indexOf(child);
+          if (idx >= 0) child.parentNode.childNodes.splice(idx, 1);
+        }
+        child.parentNode = this;
+        child.parentElement = this.nodeType === ELEMENT_NODE ? this : null;
+        child.isConnected = this.isConnected;
+        if (!refNode) {
+          this.childNodes.push(child);
+          return child;
+        }
+        const refIdx = this.childNodes.indexOf(refNode);
+        if (refIdx === -1) {
+          this.childNodes.push(child);
+        } else {
+          this.childNodes.splice(refIdx, 0, child);
+        }
+        return child;
+      }
+
+      removeChild(child) {
+        const idx = this.childNodes.indexOf(child);
+        if (idx >= 0) {
+          this.childNodes.splice(idx, 1);
+          child.parentNode = null;
+          child.parentElement = null;
+          child.isConnected = false;
+        }
+        return child;
+      }
+
+      remove() {
+        if (this.parentNode) {
+          this.parentNode.removeChild(this);
+        }
+      }
+
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      }
+    }
+
+    class MockText extends MockNode {
+      constructor(value) {
+        super(TEXT_NODE);
+        this.nodeValue = String(value);
+      }
+
+      get textContent() {
+        return this.nodeValue;
+      }
+
+      splitText(offset) {
+        const tail = new MockText(this.nodeValue.slice(offset));
+        this.nodeValue = this.nodeValue.slice(0, offset);
+        if (this.parentNode) {
+          this.parentNode.insertBefore(tail, this.nextSibling);
+        }
+        return tail;
+      }
+    }
+
+    class MockElement extends MockNode {
+      constructor(tagName, dataset = {}) {
+        super(ELEMENT_NODE);
+        this.tagName = tagName.toUpperCase();
+        this.dataset = { ...dataset };
+        this.attributes = new Map();
+        this.listeners = new Map();
+        this.disabled = false;
+        this.className = '';
+        this.trackInnerHtmlReads = false;
+      }
+
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(fn);
+      }
+
+      removeEventListener(type, fn) {
+        this.listeners.get(type)?.delete(fn);
+      }
+
+      dispatchEvent(type, event = {}) {
+        const handlers = this.listeners.get(type);
+        if (!handlers) return;
+        for (const fn of handlers) fn(event);
+      }
+
+      setAttribute(k, v) {
+        this.attributes.set(k, String(v));
+      }
+
+      getAttribute(k) {
+        return this.attributes.get(k) ?? null;
+      }
+
+      querySelector() {
+        return null;
+      }
+
+      querySelectorAll() {
+        return [];
+      }
+
+      focus() {
+        doc.activeElement = this;
+      }
+
+      get textContent() {
+        let out = '';
+        const walk = (n) => {
+          if (n.nodeType === TEXT_NODE) {
+            out += n.nodeValue;
+          } else {
+            for (const c of n.childNodes) walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      }
+
+      set textContent(val) {
+        this.childNodes = [];
+        if (val) {
+          this.appendChild(new MockText(val));
+        }
+      }
+
+      get innerHTML() {
+        if (this.trackInnerHtmlReads) {
+          stats.innerHtmlReads += 1;
+        }
+        const serialize = (n) => {
+          if (n.nodeType === TEXT_NODE) {
+            return n.nodeValue
+              .replace(/&/g, '&amp;')
+              .replace(/</g, '&lt;')
+              .replace(/>/g, '&gt;');
+          }
+          const tag = n.tagName.toLowerCase();
+          if (tag === 'br') return '<br>';
+          const cls = n.className ? ` class="${n.className}"` : '';
+          return `<${tag}${cls}>${n.childNodes.map(serialize).join('')}</${tag}>`;
+        };
+        return this.childNodes.map(serialize).join('');
+      }
+
+      set innerHTML(html) {
+        this.childNodes = [];
+        if (!html) return;
+        const stack = [this];
+        const tokenRe = /<(\/?)([a-z0-9]+)(?:\s+class="([^"]*)")?\s*\/?>|([^<]+)/gi;
+        let m;
+        while ((m = tokenRe.exec(html)) !== null) {
+          if (m[4] !== undefined) {
+            const text = m[4]
+              .replace(/&nbsp;/gi, '\u00A0')
+              .replace(/&lt;/g, '<')
+              .replace(/&gt;/g, '>')
+              .replace(/&amp;/g, '&');
+            stack[stack.length - 1].appendChild(new MockText(text));
+          } else if (m[1] === '/') {
+            if (stack.length > 1) stack.pop();
+          } else {
+            const el = new MockElement(m[2]);
+            if (m[3]) el.className = m[3];
+            stack[stack.length - 1].appendChild(el);
+            if (m[2].toLowerCase() !== 'br') {
+              stack.push(el);
+            }
+          }
+        }
+      }
+    }
+
+    class MockRange {
+      constructor() {
+        this.startContainer = null;
+        this.startOffset = 0;
+        this.endContainer = null;
+        this.endOffset = 0;
+        this.root = null;
+      }
+
+      get collapsed() {
+        return this.startContainer === this.endContainer && this.startOffset === this.endOffset;
+      }
+
+      selectNodeContents(node) {
+        this.root = node;
+        this.startContainer = node;
+        this.startOffset = 0;
+        this.endContainer = node;
+        this.endOffset = node.childNodes.length;
+      }
+
+      setStart(node, offset) {
+        this.startContainer = node;
+        this.startOffset = offset;
+      }
+
+      setEnd(node, offset) {
+        this.endContainer = node;
+        this.endOffset = offset;
+      }
+
+      collapse(toStart) {
+        if (toStart) {
+          this.endContainer = this.startContainer;
+          this.endOffset = this.startOffset;
+        } else {
+          this.startContainer = this.endContainer;
+          this.startOffset = this.endOffset;
+        }
+      }
+
+      insertNode(node) {
+        if (!this.startContainer) return;
+        if (this.startContainer.nodeType === TEXT_NODE) {
+          const textNode = this.startContainer;
+          const parent = textNode.parentNode;
+          const after = textNode.splitText(this.startOffset);
+          parent.insertBefore(node, after);
+        } else {
+          const ref = this.startContainer.childNodes[this.startOffset] || null;
+          this.startContainer.insertBefore(node, ref);
+        }
+      }
+
+      toString() {
+        if (!this.root) return '';
+        let out = '';
+        let stopped = false;
+        const walk = (n) => {
+          if (stopped) return;
+          if (n === this.endContainer) {
+            if (n.nodeType === TEXT_NODE) {
+              out += n.nodeValue.slice(0, this.endOffset);
+            }
+            stopped = true;
+            return;
+          }
+          if (n.nodeType === TEXT_NODE) {
+            out += n.nodeValue;
+          } else {
+            for (const c of n.childNodes) {
+              walk(c);
+              if (stopped) return;
+            }
+          }
+        };
+        walk(this.root);
+        return out;
+      }
+    }
+
+    let activeRange = null;
+    const selection = {
+      get rangeCount() {
+        return activeRange ? 1 : 0;
+      },
+      get isCollapsed() {
+        return activeRange ? activeRange.collapsed : true;
+      },
+      get anchorNode() {
+        return activeRange ? activeRange.startContainer : null;
+      },
+      get anchorOffset() {
+        return activeRange ? activeRange.startOffset : 0;
+      },
+      get focusNode() {
+        return activeRange ? activeRange.endContainer : null;
+      },
+      get focusOffset() {
+        return activeRange ? activeRange.endOffset : 0;
+      },
+      getRangeAt() {
+        return activeRange;
+      },
+      removeAllRanges() {
+        activeRange = null;
+      },
+      addRange(r) {
+        activeRange = r;
+      },
+    };
+
+    const doc = {
+      activeElement: null,
+      listeners: new Map(),
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        this.listeners.get(type)?.delete(fn);
+      },
+      createElement(tag) {
+        const el = new MockElement(tag);
+        el.ownerDocument = doc;
+        return el;
+      },
+      createTextNode(text) {
+        const tn = new MockText(text);
+        tn.ownerDocument = doc;
+        return tn;
+      },
+      createRange() {
+        stats.createRangeCalls += 1;
+        return new MockRange();
+      },
+      createTreeWalker(root, whatToShow) {
+        stats.treeWalkerCalls += 1;
+        const showText = whatToShow === 4;
+        const stack = root ? [...root.childNodes].reverse() : [];
+        return {
+          nextNode() {
+            stats.treeWalkerNextNodeCalls += 1;
+            while (stack.length > 0) {
+              const node = stack.pop();
+              if (node.nodeType === TEXT_NODE) {
+                if (showText) return node;
+              } else if (node.childNodes && node.childNodes.length > 0) {
+                for (let i = node.childNodes.length - 1; i >= 0; i -= 1) {
+                  stack.push(node.childNodes[i]);
+                }
+              }
+            }
+            return null;
+          },
+        };
+      },
+      getSelection() {
+        return selection;
+      },
+      queryCommandState() {
+        return false;
+      },
+      execCommand() {
+        return false;
+      },
+    };
+
+    function setCaret(node, offset) {
+      const r = new MockRange();
+      r.setStart(node, offset);
+      r.collapse(true);
+      activeRange = r;
+    }
+
+    function resetStats() {
+      stats.treeWalkerCalls = 0;
+      stats.treeWalkerNextNodeCalls = 0;
+      stats.createRangeCalls = 0;
+      stats.innerHtmlReads = 0;
+    }
+
+    return { doc, MockElement, MockText, MockRange, stats, setCaret, resetStats, selection };
+  }
+
+  function withMockDom(fn) {
+    const prevDoc = globalThis.document;
+    const prevNode = globalThis.Node;
+    const prevNodeFilter = globalThis.NodeFilter;
+    const env = createMockDomEnv();
+
+    globalThis.document = env.doc;
+    globalThis.Node = { ELEMENT_NODE, TEXT_NODE };
+    globalThis.NodeFilter = { SHOW_TEXT: 4 };
+
+    try {
+      return fn(env);
+    } finally {
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+      if (prevNode === undefined) delete globalThis.Node;
+      else globalThis.Node = prevNode;
+      if (prevNodeFilter === undefined) delete globalThis.NodeFilter;
+      else globalThis.NodeFilter = prevNodeFilter;
+    }
+  }
+
+  it('isEditorDomEmpty matches isEditorHtmlEmpty on empty and non-empty fixtures and short-circuits in O(1)', () => {
+    withMockDom((env) => {
+      const fixtures = [
+        '',
+        '<p><br></p>',
+        '<p>   \t\n  </p>',
+        '<p>&nbsp;\u200B\uFEFF</p>',
+        '<mark class="note-highlight">\u200B</mark>',
+        '<p>Halló</p>',
+        '<p>   </p><p><strong>Texti</strong></p>',
+        '<mark class="note-highlight">Áhersla</mark>',
+      ];
+
+      for (const html of fixtures) {
+        const el = env.doc.createElement('div');
+        el.innerHTML = html;
+        assert.equal(
+          isEditorDomEmpty(el),
+          isEditorHtmlEmpty(html),
+          `isEditorDomEmpty must match isEditorHtmlEmpty for fixture: ${JSON.stringify(html)}`,
+        );
+      }
+
+      // Short-circuit check: 200 paragraphs, first one has visible text -> stops on first text node
+      const largeEl = env.doc.createElement('div');
+      largeEl.innerHTML = Array.from({ length: 200 }, (_, i) => `<p>Málsgrein ${i}</p>`).join('');
+      env.resetStats();
+      assert.equal(isEditorDomEmpty(largeEl), false);
+      assert.equal(env.stats.treeWalkerCalls, 1);
+      assert.equal(
+        env.stats.treeWalkerNextNodeCalls,
+        1,
+        'isEditorDomEmpty must short-circuit on the very first visible text node',
+      );
+    });
+  });
+
+  it('keystroke input events run zero sanitizeHtml, innerHTML, or captureSelectionState calls and reconcile after 400 ms', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+
+    withMockDom((env) => {
+      const titleEl = env.doc.createElement('div');
+      const editorEl = env.doc.createElement('div');
+      editorEl.trackInnerHtmlReads = true;
+      const undoBtn = env.doc.createElement('button');
+      undoBtn.dataset.command = 'undo';
+      const redoBtn = env.doc.createElement('button');
+      redoBtn.dataset.command = 'redo';
+
+      let sanitizeCalls = 0;
+      const controller = createEditorController({
+        titleEl,
+        editorEl,
+        toolbarButtons: [undoBtn, redoBtn],
+        headingMenuEl: null,
+        onChange: () => {},
+        sanitize(html) {
+          sanitizeCalls += 1;
+          return sanitizeHtml(html);
+        },
+      });
+
+      try {
+        controller.load({ title: 'Titill', html: '<p>Fyrsta</p><p>Önnur</p>' });
+        assert.equal(undoBtn.disabled, true);
+        assert.equal(redoBtn.disabled, true);
+
+        // Simulate body keystroke
+        const firstText = editorEl.firstChild.firstChild;
+        firstText.nodeValue = 'Fyrsta!';
+        env.setCaret(firstText, firstText.nodeValue.length);
+
+        sanitizeCalls = 0;
+        env.resetStats();
+        editorEl.dispatchEvent('input');
+
+        assert.equal(sanitizeCalls, 0, 'body input must not call sanitizeHtml synchronously');
+        assert.equal(env.stats.innerHtmlReads, 0, 'non-empty body input must not read editorEl.innerHTML');
+        assert.equal(env.stats.createRangeCalls, 0, 'body input must not call captureSelectionState');
+        assert.equal(env.stats.treeWalkerCalls, 1, 'only isEditorDomEmpty should walk DOM (ZWSP scan skipped)');
+        assert.equal(env.stats.treeWalkerNextNodeCalls, 1, 'isEditorDomEmpty must short-circuit on first text node');
+        assert.equal(undoBtn.disabled, false, 'undoBtn must enable immediately on first body keystroke');
+        assert.equal(redoBtn.disabled, true, 'redoBtn must disable immediately on body keystroke');
+
+        // Simulate title keystroke while body is non-empty
+        titleEl.textContent = 'Titill 2';
+        env.setCaret(titleEl.firstChild, titleEl.firstChild.nodeValue.length);
+        sanitizeCalls = 0;
+        env.resetStats();
+        titleEl.dispatchEvent('input');
+
+        assert.equal(sanitizeCalls, 0, 'title input must not call sanitizeHtml synchronously');
+        assert.equal(env.stats.innerHtmlReads, 0, 'title input must never read editorEl.innerHTML');
+        assert.equal(env.stats.createRangeCalls, 0, 'title input must not call captureSelectionState');
+        assert.equal(undoBtn.disabled, false);
+        assert.equal(redoBtn.disabled, true);
+
+        // Fire 400 ms debounce timer -> reconciles with a single sanitizeHtml call
+        sanitizeCalls = 0;
+        t.mock.timers.tick(400);
+        assert.equal(sanitizeCalls, 1, '400 ms history commit must sanitize body exactly once');
+        assert.equal(undoBtn.disabled, false);
+        assert.equal(redoBtn.disabled, true);
+
+        // getSnapshot also calls sanitizeHtml at most once
+        sanitizeCalls = 0;
+        const snap = controller.getSnapshot();
+        assert.equal(sanitizeCalls, 1, 'getSnapshot must call sanitizeHtml once for non-empty body');
+        assert.equal(snap.title, 'Titill 2');
+        assert.equal(snap.html, '<p>Fyrsta!</p><p>Önnur</p>');
+
+        // Revert-within-400ms reconciliation: edit then revert back before timer fires
+        controller.load({ title: 'Sama', html: '<p>Byrjun</p>' });
+        assert.equal(undoBtn.disabled, true);
+        const bodyText = editorEl.firstChild.firstChild;
+        bodyText.nodeValue = 'ByrjunX';
+        env.setCaret(bodyText, bodyText.nodeValue.length);
+        editorEl.dispatchEvent('input');
+        assert.equal(undoBtn.disabled, false);
+
+        bodyText.nodeValue = 'Byrjun';
+        env.setCaret(bodyText, bodyText.nodeValue.length);
+        editorEl.dispatchEvent('input');
+        assert.equal(undoBtn.disabled, false, 'undoBtn stays enabled until 400 ms reconciliation');
+
+        t.mock.timers.tick(400);
+        assert.equal(undoBtn.disabled, true, 'undoBtn must disable again once 400 ms timer reconciles no-op edit');
+      } finally {
+        controller.destroy();
+      }
+    });
+  });
+
+  it('hasPendingZwsp triggers cleanup after collapsed highlight toggle and skips scans on subsequent keystrokes', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+
+    withMockDom((env) => {
+      const titleEl = env.doc.createElement('div');
+      const editorEl = env.doc.createElement('div');
+      const highlightBtn = env.doc.createElement('button');
+      highlightBtn.dataset.command = 'highlight';
+      const undoBtn = env.doc.createElement('button');
+      undoBtn.dataset.command = 'undo';
+      const redoBtn = env.doc.createElement('button');
+      redoBtn.dataset.command = 'redo';
+
+      const controller = createEditorController({
+        titleEl,
+        editorEl,
+        toolbarButtons: [highlightBtn, undoBtn, redoBtn],
+        headingMenuEl: null,
+        onChange: () => {},
+      });
+
+      try {
+        controller.load({
+          title: 'Áhersla',
+          html: '<p>Fyrsta</p><p>Önnur</p><p>Þriðja</p>',
+        });
+
+        // Collapsed caret at end of first paragraph
+        const firstText = editorEl.firstChild.firstChild;
+        env.setCaret(firstText, firstText.nodeValue.length);
+        editorEl.focus();
+
+        // Toggle highlight with collapsed caret -> inserts <mark>\u200B</mark> and sets hasPendingZwsp = true
+        highlightBtn.dispatchEvent('click');
+        const markEl = editorEl.firstChild.childNodes.find((n) => n.tagName === 'MARK');
+        assert.ok(markEl, 'collapsed highlight toggle must insert a <mark> element');
+        assert.equal(markEl.firstChild.nodeValue, '\u200B');
+
+        // User types 'A' into the highlighted placeholder text node
+        const zwspText = markEl.firstChild;
+        zwspText.nodeValue = '\u200BA';
+        env.setCaret(zwspText, 2);
+
+        env.resetStats();
+        editorEl.dispatchEvent('input');
+
+        assert.equal(zwspText.nodeValue, 'A', 'ZWSP placeholder must be stripped on first typed character');
+        assert.equal(env.selection.anchorNode, zwspText);
+        assert.equal(env.selection.anchorOffset, 1, 'caret offset must shift left by 1 after stripping ZWSP');
+        // 2 TreeWalker calls on this keystroke: 1 for cleanupZeroWidthSpaces, 1 for isEditorDomEmpty
+        assert.equal(env.stats.treeWalkerCalls, 2);
+
+        // Subsequent keystroke: hasPendingZwsp is now false -> cleanupZeroWidthSpaces skips TreeWalker scan
+        zwspText.nodeValue = 'AB';
+        env.setCaret(zwspText, 2);
+        env.resetStats();
+        editorEl.dispatchEvent('input');
+
+        assert.equal(
+          env.stats.treeWalkerCalls,
+          1,
+          'subsequent keystrokes after ZWSP removal must skip cleanupZeroWidthSpaces TreeWalker scan',
+        );
+        assert.equal(env.stats.treeWalkerNextNodeCalls, 1);
+
+        // Verify load() resets hasPendingZwsp even if a placeholder was never typed into
+        env.setCaret(zwspText, 2);
+        highlightBtn.dispatchEvent('click');
+        controller.load({ title: 'Ný', html: '<p>Texti</p>' });
+        const loadedText = editorEl.firstChild.firstChild;
+        loadedText.nodeValue = 'Texti!';
+        env.setCaret(loadedText, loadedText.nodeValue.length);
+        env.resetStats();
+        editorEl.dispatchEvent('input');
+        assert.equal(env.stats.treeWalkerCalls, 1, 'load() must reset hasPendingZwsp');
+      } finally {
+        controller.destroy();
+      }
+    });
+  });
+
+  it('clearing all body text sets data-empty immediately and undo() within 400 ms restores previous content', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+
+    withMockDom((env) => {
+      const titleEl = env.doc.createElement('div');
+      const editorEl = env.doc.createElement('div');
+      const undoBtn = env.doc.createElement('button');
+      undoBtn.dataset.command = 'undo';
+      const redoBtn = env.doc.createElement('button');
+      redoBtn.dataset.command = 'redo';
+
+      const controller = createEditorController({
+        titleEl,
+        editorEl,
+        toolbarButtons: [undoBtn, redoBtn],
+        headingMenuEl: null,
+        onChange: () => {},
+      });
+
+      try {
+        controller.load({ title: 'Bók', html: '<p>Mikilvægt efni</p>' });
+        assert.equal(editorEl.dataset.empty, 'false');
+        assert.equal(undoBtn.disabled, true);
+
+        // User deletes all body content leaving only <p><br></p>
+        editorEl.innerHTML = '<p><br></p>';
+        editorEl.focus();
+        editorEl.dispatchEvent('input');
+
+        assert.equal(editorEl.dataset.empty, 'true', 'data-empty must become "true" immediately on deletion');
+        assert.equal(editorEl.innerHTML, '', 'empty <p><br></p> markup must be normalized to empty string');
+        assert.equal(undoBtn.disabled, false, 'undoBtn must be enabled immediately');
+        assert.equal(redoBtn.disabled, true);
+
+        // User presses Undo before 400 ms elapse
+        controller.undo();
+
+        assert.equal(editorEl.innerHTML, '<p>Mikilvægt efni</p>', 'undo() within 400 ms must restore previous content');
+        assert.equal(editorEl.dataset.empty, 'false');
+        assert.equal(undoBtn.disabled, true);
+        assert.equal(redoBtn.disabled, false, 'redoBtn must be enabled after undoing the deletion');
+
+        // User types a new edit while redo is available -> redo() before 400 ms must not discard the live edit
+        const textNode = editorEl.firstChild.firstChild;
+        textNode.nodeValue = 'Mikilvægt efni 2';
+        env.setCaret(textNode, textNode.nodeValue.length);
+        editorEl.dispatchEvent('input');
+        assert.equal(redoBtn.disabled, true);
+
+        controller.redo();
+        assert.equal(
+          editorEl.innerHTML,
+          '<p>Mikilvægt efni 2</p>',
+          'redo() with pending input must reconcile and branch instead of discarding live edit',
+        );
+        assert.equal(redoBtn.disabled, true);
+        assert.equal(undoBtn.disabled, false);
+      } finally {
+        controller.destroy();
+      }
+    });
   });
 });
