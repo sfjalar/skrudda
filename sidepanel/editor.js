@@ -11,6 +11,7 @@ const HISTORY_DEBOUNCE_MS = 400;
 const VISIBLE_CHAR_RE = /[^\u200B\uFEFF\u00A0\s]/;
 const INLINE_SHELL_TAGS = new Set(['B', 'STRONG', 'I', 'EM', 'S', 'STRIKE', 'DEL', 'MARK']);
 const HEADING_TAGS = new Set(['H1', 'H2', 'H3']);
+const MAX_LIST_DEPTH = 3;
 
 export function isEditorDomEmpty(rootEl) {
   if (!rootEl) return true;
@@ -946,6 +947,360 @@ export function createEditorController({
     return true;
   }
 
+  function tryConvertMarkdownList() {
+    const sel = document.getSelection();
+    if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return false;
+    if (!isSelectionInside(editorEl)) return false;
+
+    const range = sel.getRangeAt(0);
+    const textNode = range.startContainer;
+    if (textNode.nodeType !== Node.TEXT_NODE) return false;
+
+    if (
+      findAncestorTag(textNode, 'UL', editorEl) ||
+      findAncestorTag(textNode, 'LI', editorEl) ||
+      findActiveHeadingTag(textNode, editorEl)
+    ) {
+      return false;
+    }
+
+    const block = findAncestorTag(textNode, 'P', editorEl) || editorEl;
+    // Only trigger when this text node is at the very start of its block.
+    let probe = textNode;
+    while (probe && probe !== block) {
+      let prev = probe.previousSibling;
+      while (prev) {
+        if ((prev.textContent || '').replace(/\u200B/g, '') !== '') {
+          return false;
+        }
+        prev = prev.previousSibling;
+      }
+      probe = probe.parentNode;
+    }
+
+    const value = textNode.nodeValue || '';
+    const match = value.match(/^[-*][\u0020\u00A0]/);
+    if (!match) return false;
+
+    commitHistoryNow();
+
+    const prefixLen = match[0].length;
+    const caretOffset = range.startOffset;
+    textNode.nodeValue = value.slice(prefixLen);
+
+    const ul = document.createElement('ul');
+    const li = document.createElement('li');
+    ul.appendChild(li);
+
+    if (block !== editorEl && block.parentNode) {
+      while (block.firstChild) {
+        li.appendChild(block.firstChild);
+      }
+      block.parentNode.replaceChild(ul, block);
+    } else {
+      // Bare text node at editor root: wrap this inline run up to the next block/BR.
+      const BLOCK_TAGS = new Set(['P', 'DIV', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI']);
+      let topNode = textNode;
+      while (topNode.parentNode && topNode.parentNode !== editorEl) {
+        topNode = topNode.parentNode;
+      }
+      editorEl.insertBefore(ul, topNode);
+      let cursor = topNode;
+      while (cursor) {
+        const next = cursor.nextSibling;
+        if (cursor.nodeType === Node.ELEMENT_NODE && BLOCK_TAGS.has(cursor.tagName)) {
+          break;
+        }
+        if (cursor.nodeType === Node.ELEMENT_NODE && cursor.tagName === 'BR') {
+          cursor.remove();
+          break;
+        }
+        li.appendChild(cursor);
+        cursor = next;
+      }
+    }
+
+    const isItemEmpty = (li.textContent || '').replace(/\u200B/g, '') === '';
+    const nextRange = document.createRange();
+    if (isItemEmpty) {
+      const hasBr = Array.from(li.childNodes).some(
+        (n) => n.nodeType === Node.ELEMENT_NODE && n.tagName === 'BR',
+      );
+      if (!hasBr) {
+        li.innerHTML = '';
+        li.appendChild(document.createElement('br'));
+      }
+      nextRange.setStart(li, 0);
+    } else if (textNode.isConnected && textNode.nodeValue.length > 0) {
+      nextRange.setStart(
+        textNode,
+        Math.max(0, Math.min(caretOffset - prefixLen, textNode.nodeValue.length)),
+      );
+    } else {
+      nextRange.setStart(li, 0);
+    }
+    nextRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(nextRange);
+
+    syncEmptyState();
+    updateToolbarState();
+    commitHistoryNow();
+    onChange?.();
+    return true;
+  }
+
+  function getListDepth(li) {
+    let depth = 0;
+    let node = li.parentNode;
+    while (node && node !== editorEl) {
+      if (node.nodeType === Node.ELEMENT_NODE && node.tagName === 'UL') {
+        depth += 1;
+      }
+      node = node.parentNode;
+    }
+    return depth;
+  }
+
+  function getMaxSublistDepth(el) {
+    let maxChild = 0;
+    for (const child of el.childNodes) {
+      if (child.nodeType === Node.ELEMENT_NODE) {
+        const sub = getMaxSublistDepth(child);
+        const add = child.tagName === 'UL' ? 1 : 0;
+        if (add + sub > maxChild) {
+          maxChild = add + sub;
+        }
+      }
+    }
+    return maxChild;
+  }
+
+  function restoreRangeEndpoints(sel, startContainer, startOffset, endContainer, endOffset, fallbackEl) {
+    if (!sel) return;
+    if (startContainer && startContainer.isConnected && endContainer && endContainer.isConnected) {
+      const maxStart =
+        startContainer.nodeType === Node.TEXT_NODE
+          ? (startContainer.nodeValue || '').length
+          : startContainer.childNodes.length;
+      const maxEnd =
+        endContainer.nodeType === Node.TEXT_NODE
+          ? (endContainer.nodeValue || '').length
+          : endContainer.childNodes.length;
+      const nextRange = document.createRange();
+      nextRange.setStart(startContainer, Math.max(0, Math.min(startOffset, maxStart)));
+      nextRange.setEnd(endContainer, Math.max(0, Math.min(endOffset, maxEnd)));
+      sel.removeAllRanges();
+      sel.addRange(nextRange);
+      return;
+    }
+    if (fallbackEl) {
+      placeCaretAtStart(fallbackEl);
+    }
+  }
+
+  function indentListItem(li) {
+    const parentUl = li?.parentNode;
+    if (!parentUl || parentUl.nodeType !== Node.ELEMENT_NODE || parentUl.tagName !== 'UL') {
+      return false;
+    }
+
+    let prevLi = li.previousSibling;
+    while (prevLi && (prevLi.nodeType !== Node.ELEMENT_NODE || prevLi.tagName !== 'LI')) {
+      prevLi = prevLi.previousSibling;
+    }
+    if (!prevLi) return false;
+
+    if (getListDepth(li) + getMaxSublistDepth(li) >= MAX_LIST_DEPTH) {
+      return false;
+    }
+
+    commitHistoryNow();
+
+    const sel = document.getSelection();
+    const range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+    const savedStartContainer = range?.startContainer || null;
+    const savedStartOffset = range?.startOffset ?? 0;
+    const savedEndContainer = range?.endContainer || null;
+    const savedEndOffset = range?.endOffset ?? 0;
+
+    let targetUl = null;
+    for (let node = prevLi.lastChild; node; node = node.previousSibling) {
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        if (node.tagName === 'UL') {
+          targetUl = node;
+        }
+        break;
+      }
+      if (node.nodeType === Node.TEXT_NODE && (node.nodeValue || '').trim() !== '') {
+        break;
+      }
+    }
+    if (!targetUl) {
+      targetUl = document.createElement('ul');
+      prevLi.appendChild(targetUl);
+    }
+
+    targetUl.appendChild(li);
+
+    restoreRangeEndpoints(
+      sel,
+      savedStartContainer,
+      savedStartOffset,
+      savedEndContainer,
+      savedEndOffset,
+      li,
+    );
+
+    syncEmptyState();
+    updateToolbarState();
+    commitHistoryNow();
+    onChange?.();
+    return true;
+  }
+
+  function outdentListItem(li) {
+    const parentUl = li?.parentNode;
+    if (!parentUl || parentUl.nodeType !== Node.ELEMENT_NODE || parentUl.tagName !== 'UL') {
+      return false;
+    }
+
+    commitHistoryNow();
+
+    const sel = document.getSelection();
+    const range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+    let savedStartContainer = range?.startContainer || null;
+    const savedStartOffset = range?.startOffset ?? 0;
+    let savedEndContainer = range?.endContainer || null;
+    const savedEndOffset = range?.endOffset ?? 0;
+
+    const parentLi =
+      parentUl.parentNode?.nodeType === Node.ELEMENT_NODE && parentUl.parentNode.tagName === 'LI'
+        ? parentUl.parentNode
+        : null;
+    const grandParentUl =
+      parentLi?.parentNode?.nodeType === Node.ELEMENT_NODE && parentLi.parentNode.tagName === 'UL'
+        ? parentLi.parentNode
+        : null;
+
+    let fallbackEl = li;
+
+    if (parentLi && grandParentUl) {
+      const itemsToMove = [li];
+      let sib = li.nextSibling;
+      while (sib) {
+        const next = sib.nextSibling;
+        if (sib.nodeType === Node.ELEMENT_NODE && sib.tagName === 'LI') {
+          itemsToMove.push(sib);
+        }
+        sib = next;
+      }
+
+      const insertRef = parentLi.nextSibling;
+      for (const item of itemsToMove) {
+        grandParentUl.insertBefore(item, insertRef);
+      }
+
+      const hasRemainingLi = Array.from(parentUl.childNodes).some(
+        (n) => n.nodeType === Node.ELEMENT_NODE && n.tagName === 'LI',
+      );
+      if (!hasRemainingLi) {
+        parentUl.remove();
+      }
+    } else {
+      const ulParent = parentUl.parentNode;
+      if (!ulParent) return false;
+
+      const followingItems = [];
+      let sib = li.nextSibling;
+      while (sib) {
+        const next = sib.nextSibling;
+        if (sib.nodeType === Node.ELEMENT_NODE && sib.tagName === 'LI') {
+          followingItems.push(sib);
+        }
+        sib = next;
+      }
+
+      const p = document.createElement('p');
+      const nestedUls = [];
+      while (li.firstChild) {
+        const child = li.firstChild;
+        if (child.nodeType === Node.ELEMENT_NODE && child.tagName === 'UL') {
+          nestedUls.push(child);
+          child.remove();
+        } else {
+          p.appendChild(child);
+        }
+      }
+
+      const isParagraphEmpty = (p.textContent || '').replace(/\u200B/g, '') === '';
+      const hasBr = Array.from(p.childNodes).some(
+        (n) => n.nodeType === Node.ELEMENT_NODE && n.tagName === 'BR',
+      );
+      if (isParagraphEmpty && !hasBr) {
+        p.appendChild(document.createElement('br'));
+      }
+
+      let hasPrevItems = false;
+      for (let prev = li.previousSibling; prev; prev = prev.previousSibling) {
+        if (prev.nodeType === Node.ELEMENT_NODE && prev.tagName === 'LI') {
+          hasPrevItems = true;
+          break;
+        }
+      }
+
+      li.remove();
+
+      if (!hasPrevItems) {
+        ulParent.insertBefore(p, parentUl);
+        for (const nestedUl of nestedUls) {
+          ulParent.insertBefore(nestedUl, parentUl);
+        }
+        if (followingItems.length === 0) {
+          parentUl.remove();
+        }
+      } else {
+        let anchor = parentUl;
+        ulParent.insertBefore(p, anchor.nextSibling);
+        anchor = p;
+        for (const nestedUl of nestedUls) {
+          ulParent.insertBefore(nestedUl, anchor.nextSibling);
+          anchor = nestedUl;
+        }
+        if (followingItems.length > 0) {
+          const afterUl = document.createElement('ul');
+          for (const item of followingItems) {
+            afterUl.appendChild(item);
+          }
+          ulParent.insertBefore(afterUl, anchor.nextSibling);
+        }
+      }
+
+      if (savedStartContainer === li) {
+        savedStartContainer = p;
+      }
+      if (savedEndContainer === li) {
+        savedEndContainer = p;
+      }
+      fallbackEl = p;
+    }
+
+    restoreRangeEndpoints(
+      sel,
+      savedStartContainer,
+      savedStartOffset,
+      savedEndContainer,
+      savedEndOffset,
+      fallbackEl,
+    );
+
+    syncEmptyState();
+    updateToolbarState();
+    commitHistoryNow();
+    onChange?.();
+    return true;
+  }
+
   function unwrapMarkWithCaret(mark, range) {
     const sel = document.getSelection();
     const parent = mark.parentNode;
@@ -1466,6 +1821,22 @@ export function createEditorController({
   });
 
   addListener(editorEl, 'keydown', (e) => {
+    if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const sel = document.getSelection();
+      const anchorNode = sel && sel.rangeCount > 0 && isSelectionInside(editorEl) ? sel.anchorNode : null;
+      const li = anchorNode ? findAncestorTag(anchorNode, 'LI', editorEl) : null;
+      if (li) {
+        e.preventDefault();
+        pendingTabFocus = false;
+        if (e.shiftKey) {
+          outdentListItem(li);
+        } else {
+          indentListItem(li);
+        }
+        return;
+      }
+    }
+
     if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       commitHistoryNow();
       return;
@@ -1524,6 +1895,9 @@ export function createEditorController({
     } else if (e.shiftKey && key === 'h') {
       e.preventDefault();
       execCommand('highlight');
+    } else if (e.shiftKey && (e.key === '8' || e.key === '*' || e.code === 'Digit8')) {
+      e.preventDefault();
+      execCommand('insertUnorderedList');
     }
   });
 
@@ -1659,7 +2033,7 @@ export function createEditorController({
   addListener(editorEl, 'input', () => {
     clearKeyboardFocus(editorEl);
     cleanupZeroWidthSpaces();
-    if (tryConvertMarkdownHeading()) {
+    if (tryConvertMarkdownHeading() || tryConvertMarkdownList()) {
       return;
     }
     const empty = syncEmptyState();
