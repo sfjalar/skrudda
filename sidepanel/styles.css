@@ -607,13 +607,13 @@ button {
 .notebook-card-actions {
   display: flex;
   align-items: center;
-  gap: var(--gutter-xs);
+  gap: 2px;
   flex-shrink: 0;
 }
 
 .notebook-card-actions .btn-icon {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
 }
 
 .btn-icon-pin {
@@ -797,7 +797,13 @@ button {
 .editor-topbar-actions {
   display: flex;
   align-items: center;
-  gap: var(--gutter-xs);
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.editor-topbar-actions .btn-icon {
+  width: 32px;
+  height: 32px;
 }
 
 .save-status {
@@ -1192,6 +1198,34 @@ button {
   border-radius: var(--radius-sm);
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
+}
+
+/* Editor Footer */
+
+.editor-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gutter-sm);
+  padding: var(--gutter-sm) var(--page-margin);
+  background: var(--surface);
+  border-top: 1px solid var(--outline-variant);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 400;
+  color: var(--on-surface-variant);
+  font-variant-numeric: tabular-nums;
+}
+
+.editor-stats,
+.editor-updated-at {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Native <dialog> Modals */

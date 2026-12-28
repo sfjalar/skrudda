@@ -111,14 +111,33 @@
         <div class="editor-topbar-actions">
           <span id="save-status" class="save-status" role="status" aria-live="polite">Vistað</span>
 
+          <button
+            id="btn-pin-note"
+            type="button"
+            class="btn-icon btn-icon-pin"
+            aria-pressed="false"
+            aria-label="Festa minnisbók"
+            title="Festa minnisbók"
+          >
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+              <path d="M14 4v5c0 1.12.37 2.16 1 3H9c.65-.86 1-1.9 1-3V4h4m3-2H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3V4h1c.55 0 1-.45 1-1s-.45-1-1-1Z" />
+            </svg>
+          </button>
+
+          <button id="btn-duplicate-note" type="button" class="btn-icon" aria-label="Tvöfalda minnisbók" title="Tvöfalda minnisbók">
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+              <path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6Zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2Zm0 14H8V4h12v12Zm-7-2h2v-3h3V9h-3V6h-2v3h-3v2h3v3Z" />
+            </svg>
+          </button>
+
           <button id="btn-copy-all" type="button" class="btn-icon" aria-label="Afrita allan texta" title="Afrita allan texta">
-            <svg class="icon" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
               <path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1Zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2Zm0 16H8V7h11v14Z" />
             </svg>
           </button>
 
           <button id="btn-delete-note" type="button" class="btn-icon btn-icon-danger" aria-label="Eyða minnisbók" title="Eyða minnisbók">
-            <svg class="icon" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
               <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12ZM8 9h8v10H8V9Zm7.5-5-1-1h-5l-1 1H5v2h14V4h-3.5Z" />
             </svg>
           </button>
@@ -245,6 +264,11 @@
         data-empty="true"
       ></div>
     </main>
+
+    <footer class="editor-footer" aria-label="Tölfræði minnisbókar">
+      <span id="editor-stats" class="editor-stats">0 orð · 0 stafir</span>
+      <span id="editor-updated-at" class="editor-updated-at">Rétt í þessu</span>
+    </footer>
   </section>
 
   <!-- New Notebook Modal -->

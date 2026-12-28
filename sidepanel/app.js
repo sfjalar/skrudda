@@ -1,5 +1,14 @@
-import { formatNotebookCount, formatRelativeTime } from './formatters.js';
-import { buildClipboardHtml, extractPlainText } from './sanitizer.js';
+import {
+  formatNotebookCount,
+  formatRelativeTime,
+  countTextStats,
+  formatNoteStats,
+} from './formatters.js';
+import {
+  buildClipboardHtml,
+  extractBodyPlainText,
+  extractPlainText,
+} from './sanitizer.js';
 import {
   filterNotebooks,
   formatSearchCount,
@@ -15,6 +24,7 @@ import {
   listNotebooksWithBodies,
   getNotebook,
   createNotebook,
+  duplicateNotebook,
   updateNotebook,
   toggleNotebookPin,
   deleteNotebook,
@@ -45,6 +55,8 @@ const openNewModalBtn = document.getElementById('open-new-modal');
 
 const btnBack = document.getElementById('btn-back');
 const saveStatusEl = document.getElementById('save-status');
+const btnPinNote = document.getElementById('btn-pin-note');
+const btnDuplicateNote = document.getElementById('btn-duplicate-note');
 const btnCopyAll = document.getElementById('btn-copy-all');
 const btnDeleteNote = document.getElementById('btn-delete-note');
 
@@ -52,6 +64,8 @@ const toolbarButtons = Array.from(document.querySelectorAll('[data-command]'));
 const headingMenuEl = document.getElementById('heading-menu');
 const noteTitleEl = document.getElementById('note-title');
 const noteEditorEl = document.getElementById('note-editor');
+const editorStatsEl = document.getElementById('editor-stats');
+const editorUpdatedAtEl = document.getElementById('editor-updated-at');
 
 const newNotebookModal = document.getElementById('new-notebook-modal');
 const closeNewModalBtn = document.getElementById('close-new-modal');
@@ -69,12 +83,16 @@ let currentSortMode = DEFAULT_SORT_MODE;
 let searchQuery = '';
 let notebooksSyncVersion = 0;
 let currentNotebookId = null;
+let currentNotebookPinned = false;
+let currentNotebookUpdatedAt = null;
 let saveTimer = null;
 let isDirty = false;
 let statusResetTimer = null;
 let isCopyToastActive = false;
 let pendingDeleteId = null;
 let overviewRefreshTimer = null;
+let editorRefreshTimer = null;
+let isDuplicatingNote = false;
 let pendingSavePayload = null;
 let isProcessingSaves = false;
 let activeDrainPromise = null;
@@ -88,6 +106,7 @@ const editorController = createEditorController({
   headingMenuEl,
   onChange: () => {
     scheduleSave();
+    updateEditorStats();
   },
 });
 
@@ -249,6 +268,14 @@ function createNotebookCard(notebook, { headingTag = 'h2' } = {}) {
   pinBtn.title = isPinned ? 'Losa' : 'Festa';
   pinBtn.appendChild(createIcon(isPinned ? 'push_pin' : 'push_pin_outline', 18));
 
+  const duplicateBtn = document.createElement('button');
+  duplicateBtn.type = 'button';
+  duplicateBtn.className = 'btn-icon';
+  duplicateBtn.dataset.action = 'duplicate';
+  duplicateBtn.setAttribute('aria-label', `Tvöfalda ${displayTitle}`);
+  duplicateBtn.title = 'Tvöfalda';
+  duplicateBtn.appendChild(createIcon('library_add', 18));
+
   const copyBtn = document.createElement('button');
   copyBtn.type = 'button';
   copyBtn.className = 'btn-icon';
@@ -265,7 +292,7 @@ function createNotebookCard(notebook, { headingTag = 'h2' } = {}) {
   deleteBtn.title = 'Eyða';
   deleteBtn.appendChild(createIcon('delete', 18));
 
-  actionsDiv.append(pinBtn, copyBtn, deleteBtn);
+  actionsDiv.append(pinBtn, duplicateBtn, copyBtn, deleteBtn);
   article.append(mainBtn, actionsDiv);
   return article;
 }
@@ -362,6 +389,47 @@ function stopOverviewRefreshTimer() {
   }
 }
 
+function syncEditorPinButton(pinned) {
+  currentNotebookPinned = pinned === true;
+  btnPinNote.setAttribute('aria-pressed', currentNotebookPinned ? 'true' : 'false');
+  const label = currentNotebookPinned ? 'Losa minnisbók' : 'Festa minnisbók';
+  btnPinNote.setAttribute('aria-label', label);
+  btnPinNote.title = label;
+  setButtonIcon(
+    btnPinNote,
+    currentNotebookPinned ? 'push_pin' : 'push_pin_outline',
+    getHeaderIconSize(btnPinNote),
+  );
+}
+
+function updateEditorStats(htmlOverride = null) {
+  const html = htmlOverride !== null ? htmlOverride : noteEditorEl.innerHTML;
+  const plainBody = extractBodyPlainText(html);
+  const { words, chars } = countTextStats(plainBody);
+  editorStatsEl.textContent = formatNoteStats(words, chars);
+}
+
+function updateEditorTimestamp(updatedAt = currentNotebookUpdatedAt) {
+  currentNotebookUpdatedAt = updatedAt;
+  editorUpdatedAtEl.textContent = formatRelativeTime(updatedAt);
+}
+
+function startEditorRefreshTimer() {
+  stopEditorRefreshTimer();
+  editorRefreshTimer = setInterval(() => {
+    if (!viewEditor.hidden && currentNotebookUpdatedAt !== null) {
+      updateEditorTimestamp(currentNotebookUpdatedAt);
+    }
+  }, OVERVIEW_REFRESH_MS);
+}
+
+function stopEditorRefreshTimer() {
+  if (editorRefreshTimer !== null) {
+    clearInterval(editorRefreshTimer);
+    editorRefreshTimer = null;
+  }
+}
+
 function updateSaveStatusDisplay() {
   if (isCopyToastActive) return;
   saveStatusEl.textContent = isDirty || isProcessingSaves || pendingSavePayload ? 'Vistar...' : 'Vistað';
@@ -405,6 +473,9 @@ async function drainSaveQueue() {
           notebooks.unshift(summary);
         }
         notebooks = sortNotebooks(notebooks, currentSortMode);
+        if (summary.id === currentNotebookId) {
+          updateEditorTimestamp(summary.updatedAt);
+        }
       }
     }
   } finally {
@@ -462,12 +533,16 @@ async function openEditor(id, { focus = null } = {}) {
   currentNotebookId = notebook.id;
   isDirty = false;
   saveStatusEl.textContent = 'Vistað';
+  syncEditorPinButton(notebook.pinned === true);
 
   viewOverview.hidden = true;
   viewEditor.hidden = false;
   stopOverviewRefreshTimer();
 
   editorController.load(notebook);
+  updateEditorStats(notebook.html);
+  updateEditorTimestamp(notebook.updatedAt);
+  startEditorRefreshTimer();
 
   const editorMain = viewEditor.querySelector('.editor-main');
   if (editorMain) {
@@ -486,8 +561,11 @@ async function showOverview() {
   editorController.closeMenus();
   await flushSave();
   resetEditorCopyFeedback();
+  stopEditorRefreshTimer();
 
   currentNotebookId = null;
+  currentNotebookPinned = false;
+  currentNotebookUpdatedAt = null;
   isDirty = false;
 
   notebooks = await loadOverviewNotebooks();
@@ -539,6 +617,52 @@ async function handleCardPin(id) {
       .find((el) => el.dataset.id === id)
       ?.querySelector('button[data-action="pin"]');
     nextPinBtn?.focus();
+  }
+}
+
+async function handleCardDuplicate(id) {
+  if (isDuplicatingNote) return;
+  isDuplicatingNote = true;
+  try {
+    const copy = await duplicateNotebook(id);
+    await loadOverviewNotebooks();
+    renderOverview();
+    if (!copy) return;
+  } finally {
+    isDuplicatingNote = false;
+  }
+}
+
+async function handleEditorPin() {
+  if (!currentNotebookId) return;
+  const updated = await toggleNotebookPin(currentNotebookId);
+  if (!updated) {
+    await loadOverviewNotebooks();
+    return;
+  }
+
+  syncEditorPinButton(updated.pinned === true);
+  const idx = notebooks.findIndex((item) => item.id === updated.id);
+  if (idx >= 0) {
+    notebooks[idx] = { ...notebooks[idx], ...updated };
+    notebooks = sortNotebooks(notebooks, currentSortMode);
+  }
+}
+
+async function handleEditorDuplicate() {
+  if (!currentNotebookId || isDuplicatingNote) return;
+  isDuplicatingNote = true;
+  try {
+    await flushSave();
+    const copy = await duplicateNotebook(currentNotebookId);
+    if (!copy) {
+      await loadOverviewNotebooks();
+      return;
+    }
+    await loadOverviewNotebooks();
+    await openEditor(copy.id, { focus: 'body' });
+  } finally {
+    isDuplicatingNote = false;
   }
 }
 
@@ -612,6 +736,8 @@ function bindEvents() {
 
       if (actionBtn.dataset.action === 'pin') {
         await handleCardPin(id);
+      } else if (actionBtn.dataset.action === 'duplicate') {
+        await handleCardDuplicate(id);
       } else if (actionBtn.dataset.action === 'copy') {
         await handleCardCopy(id, actionBtn);
       } else if (actionBtn.dataset.action === 'delete') {
@@ -709,6 +835,14 @@ function bindEvents() {
     await showOverview();
   });
 
+  btnPinNote.addEventListener('click', async () => {
+    await handleEditorPin();
+  });
+
+  btnDuplicateNote.addEventListener('click', async () => {
+    await handleEditorDuplicate();
+  });
+
   btnCopyAll.addEventListener('click', async () => {
     await handleEditorCopy();
   });
@@ -760,7 +894,10 @@ function bindEvents() {
         await activeDrainPromise;
       }
       resetEditorCopyFeedback();
+      stopEditorRefreshTimer();
       currentNotebookId = null;
+      currentNotebookPinned = false;
+      currentNotebookUpdatedAt = null;
     }
 
     await deleteNotebook(idToDelete);
@@ -794,6 +931,12 @@ function bindEvents() {
       notebooks = sortNotebooks(hydrated, currentSortMode);
       if (!viewOverview.hidden) {
         renderOverview();
+      } else if (!viewEditor.hidden && currentNotebookId) {
+        const active = notebooks.find((item) => item.id === currentNotebookId);
+        if (active) {
+          syncEditorPinButton(active.pinned === true);
+          updateEditorTimestamp(active.updatedAt);
+        }
       }
     },
     { getSortMode: () => currentSortMode },
