@@ -5,7 +5,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
-import { formatNotebookCount, formatRelativeTime } from '../sidepanel/formatters.js';
+import {
+  formatNotebookCount,
+  formatRelativeTime,
+  countTextStats,
+  formatNoteStats,
+} from '../sidepanel/formatters.js';
 import {
   sanitizeHtml,
   extractPlainText,
@@ -47,6 +52,7 @@ import {
   listNotebooks,
   getNotebook,
   createNotebook,
+  duplicateNotebook,
   updateNotebook,
   toggleNotebookPin,
   deleteNotebook,
@@ -552,6 +558,38 @@ describe('formatters.js — formatNotebookCount', () => {
     assert.equal(formatNotebookCount(Number.NaN), '0 bækur');
     assert.equal(formatNotebookCount(undefined), '0 bækur');
     assert.equal(formatNotebookCount(null), '0 bækur');
+  });
+});
+
+describe('formatters.js — countTextStats & formatNoteStats', () => {
+  it('counts words and characters accurately including empty, whitespace, ZWSP, and bullet lists', () => {
+    assert.deepEqual(countTextStats(''), { words: 0, chars: 0 });
+    assert.deepEqual(countTextStats('   \n\t  '), { words: 0, chars: 0 });
+    assert.deepEqual(countTextStats('\u200B\uFEFF'), { words: 0, chars: 0 });
+    assert.deepEqual(countTextStats(null), { words: 0, chars: 0 });
+    assert.deepEqual(countTextStats(undefined), { words: 0, chars: 0 });
+
+    assert.deepEqual(countTextStats('Halló'), { words: 1, chars: 5 });
+    assert.deepEqual(countTextStats('Halló heimur'), { words: 2, chars: 12 });
+    assert.deepEqual(countTextStats('Lína 1\r\nLína 2'), { words: 4, chars: 13 });
+    assert.deepEqual(
+      countTextStats(extractBodyPlainText('<ul><li>Eitt</li><li>Tvö</li></ul>')),
+      { words: 2, chars: 12 },
+    );
+  });
+
+  it('formats Icelandic word and character counts with singular/plural rules', () => {
+    assert.equal(formatNoteStats(0, 0), '0 orð · 0 stafir');
+    assert.equal(formatNoteStats(1, 1), '1 orð · 1 stafur');
+    assert.equal(formatNoteStats(2, 2), '2 orð · 2 stafir');
+    assert.equal(formatNoteStats(3, 11), '3 orð · 11 stafir');
+    assert.equal(formatNoteStats(5, 21), '5 orð · 21 stafur');
+    assert.equal(formatNoteStats(20, 101), '20 orð · 101 stafur');
+    assert.equal(formatNoteStats(20, 111), '20 orð · 111 stafir');
+    assert.equal(formatNoteStats(142, 894), '142 orð · 894 stafir');
+
+    assert.equal(formatNoteStats(-5, -1), '0 orð · 0 stafir');
+    assert.equal(formatNoteStats(Number.NaN, undefined), '0 orð · 0 stafir');
   });
 });
 
@@ -1270,6 +1308,50 @@ describe('storage.js — v2 index/body CRUD, migration, sanitization & sync', ()
     assert.deepEqual(writtenKeys, [STORAGE_INDEX_KEY], 'pinned-only updateNotebook must not rewrite body key');
   });
 
+  it('duplicates a notebook with sanitized HTML, (afrit) naming, pinned: false, empty title fallback, and missing ID handling', async () => {
+    backingStore.set(STORAGE_INDEX_KEY, [
+      { id: 'src-pinned', title: 'Fundargerð', createdAt: 1000, updatedAt: 2000, pinned: true },
+      { id: 'src-blank', title: '   ', createdAt: 1500, updatedAt: 1500, pinned: false },
+    ]);
+    backingStore.set(
+      getNotebookBodyKey('src-pinned'),
+      '<script>alert(1)</script><p><b>Mikilvægt</b> efni</p>',
+    );
+    backingStore.set(getNotebookBodyKey('src-blank'), '<p>Tómur titill</p>');
+
+    const copy = await duplicateNotebook('src-pinned');
+    assert.ok(copy, 'duplicateNotebook must return the newly created copy');
+    assert.notEqual(copy.id, 'src-pinned', 'duplicate must receive a new UUID');
+    assert.equal(copy.title, 'Fundargerð (afrit)');
+    assert.equal(copy.html, '<p><strong>Mikilvægt</strong> efni</p>');
+    assert.equal(copy.pinned, false, 'duplicate must start unpinned even when source is pinned');
+    assert.equal(copy.createdAt, copy.updatedAt);
+    assert.ok(copy.createdAt > 2000, 'duplicate must receive fresh timestamps');
+
+    // Original notebook must remain untouched
+    const original = await getNotebook('src-pinned');
+    assert.equal(original.title, 'Fundargerð');
+    assert.equal(original.pinned, true);
+    assert.equal(original.createdAt, 1000);
+    assert.equal(original.updatedAt, 2000);
+
+    // Persisted copy body and index entry must match
+    const persistedCopy = await getNotebook(copy.id);
+    assert.deepEqual(persistedCopy, copy);
+
+    // Blank title falls back to "Án titils (afrit)"
+    const blankCopy = await duplicateNotebook('src-blank');
+    assert.ok(blankCopy);
+    assert.equal(blankCopy.title, 'Án titils (afrit)');
+    assert.equal(blankCopy.html, '<p>Tómur titill</p>');
+    assert.equal(blankCopy.pinned, false);
+
+    // Missing ID returns null cleanly without mutating storage
+    const countBefore = (await listNotebooks()).length;
+    assert.equal(await duplicateNotebook('does-not-exist'), null);
+    assert.equal((await listNotebooks()).length, countBefore);
+  });
+
   it('sorts pinned notebooks first across updated, Icelandic title, and created comparators', () => {
     const sample = [
       { id: 'u-untitled', title: '', createdAt: 100, updatedAt: 900, pinned: false },
@@ -1446,12 +1528,17 @@ describe('storage.js — v2 index/body CRUD, migration, sanitization & sync', ()
   });
 
   it('overview HTML and icons.js expose accessible sort controls and pin/sort SVG paths', () => {
-    for (const iconName of ['push_pin', 'push_pin_outline', 'sort', 'expand_more', 'search', 'search_off']) {
+    for (const iconName of ['push_pin', 'push_pin_outline', 'library_add', 'sort', 'expand_more', 'search', 'search_off']) {
       assert.equal(typeof ICON_PATHS[iconName], 'string', `ICON_PATHS must define ${iconName}`);
       assert.ok(ICON_PATHS[iconName].length > 10, `ICON_PATHS.${iconName} must contain a valid SVG path`);
     }
 
     const html = readUtf8('sidepanel', 'index.html');
+    assert.match(html, /\bid="btn-pin-note"/, 'index.html must define #btn-pin-note');
+    assert.match(html, /\bid="btn-duplicate-note"/, 'index.html must define #btn-duplicate-note');
+    assert.match(html, /<footer\b[^>]*\bclass="editor-footer"/, 'index.html must define <footer class="editor-footer">');
+    assert.match(html, /\bid="editor-stats"/, 'index.html must define #editor-stats');
+    assert.match(html, /\bid="editor-updated-at"/, 'index.html must define #editor-updated-at');
     assert.match(html, /<label\s+for="sort-select"[^>]*>[^<]+<\/label>/, 'index.html must label #sort-select');
     assert.match(html, /<select\b[^>]*\bid="sort-select"/, 'index.html must define #sort-select');
     assert.match(html, /<option\s+value="updated">Nýlega uppfært<\/option>/);

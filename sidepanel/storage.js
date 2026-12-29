@@ -445,6 +445,44 @@ export async function createNotebook(title = '') {
 }
 
 /**
+ * Duplicates an existing notebook with sanitized HTML, unpinned state, a new UUID,
+ * fresh timestamps, and an Icelandic `(afrit)` title suffix.
+ * Returns `null` if no notebook matches `id`.
+ * @param {string} id
+ * @returns {Promise<{id: string, title: string, html: string, createdAt: number, updatedAt: number, pinned: boolean} | null>}
+ */
+export async function duplicateNotebook(id) {
+  const targetId = String(id ?? '');
+  const adapter = getAdapter();
+  const current = await readIndex(adapter);
+  const existing = current.find((nb) => nb.id === targetId);
+  if (!existing) return null;
+
+  const rawBody = await adapter.get(getNotebookBodyKey(existing.id));
+  const html = normalizeBody(rawBody, getSanitizer(adapter));
+  const baseTitle = normalizeTitle(existing.title);
+  const copyTitle = baseTitle ? `${baseTitle} (afrit)` : 'Án titils (afrit)';
+  const now = Date.now();
+
+  const meta = {
+    id: crypto.randomUUID(),
+    title: copyTitle,
+    createdAt: now,
+    updatedAt: now,
+    pinned: false,
+  };
+
+  await adapter.set(getNotebookBodyKey(meta.id), html);
+  const next = normalizeAndSortIndex([meta, ...current]);
+  await adapter.set(STORAGE_INDEX_KEY, next);
+
+  return {
+    ...meta,
+    html,
+  };
+}
+
+/**
  * Updates an existing notebook's title, HTML content, and/or pinned state.
  * Only bumps `updatedAt` when `title` or `html` is provided.
  * Returns `null` if no notebook matches `id`.
