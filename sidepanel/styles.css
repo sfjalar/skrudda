@@ -1170,6 +1170,16 @@ button {
   margin: 0 0 var(--gutter-md);
 }
 
+.editor-surface ul ul {
+  list-style-type: circle;
+  margin-top: var(--gutter-xs);
+  margin-bottom: 0;
+}
+
+.editor-surface ul ul ul {
+  list-style-type: square;
+}
+
 .editor-surface li {
   margin-bottom: var(--gutter-xs);
 }

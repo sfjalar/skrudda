@@ -3286,3 +3286,770 @@ describe('editor.js — toolbar state coalescing, visibility gating, and diffing
     }
   });
 });
+
+describe('editor.js — Markdown list triggers, Ctrl+Shift+8 shortcut, Tab nesting, export & CSS', () => {
+  const ELEMENT_NODE = 1;
+  const TEXT_NODE = 3;
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(testDir, '..');
+
+  function createListMockDom() {
+    const executedCommands = [];
+    const commandStates = {
+      bold: false,
+      italic: false,
+      strikeThrough: false,
+      insertUnorderedList: false,
+    };
+
+    class MockNode {
+      constructor(nodeType) {
+        this.nodeType = nodeType;
+        this.parentNode = null;
+        this.parentElement = null;
+        this.childNodes = [];
+        this.isConnected = true;
+      }
+
+      get firstChild() {
+        return this.childNodes[0] || null;
+      }
+
+      get lastChild() {
+        return this.childNodes[this.childNodes.length - 1] || null;
+      }
+
+      get nextSibling() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.childNodes.indexOf(this);
+        return idx >= 0 ? this.parentNode.childNodes[idx + 1] || null : null;
+      }
+
+      get previousSibling() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.childNodes.indexOf(this);
+        return idx > 0 ? this.parentNode.childNodes[idx - 1] || null : null;
+      }
+
+      appendChild(child) {
+        if (child.parentNode) {
+          const idx = child.parentNode.childNodes.indexOf(child);
+          if (idx >= 0) child.parentNode.childNodes.splice(idx, 1);
+        }
+        child.parentNode = this;
+        child.parentElement = this.nodeType === ELEMENT_NODE ? this : null;
+        child.isConnected = this.isConnected;
+        this.childNodes.push(child);
+        return child;
+      }
+
+      insertBefore(child, refNode) {
+        if (child.parentNode) {
+          const idx = child.parentNode.childNodes.indexOf(child);
+          if (idx >= 0) child.parentNode.childNodes.splice(idx, 1);
+        }
+        child.parentNode = this;
+        child.parentElement = this.nodeType === ELEMENT_NODE ? this : null;
+        child.isConnected = this.isConnected;
+        if (!refNode) {
+          this.childNodes.push(child);
+          return child;
+        }
+        const refIdx = this.childNodes.indexOf(refNode);
+        if (refIdx === -1) {
+          this.childNodes.push(child);
+        } else {
+          this.childNodes.splice(refIdx, 0, child);
+        }
+        return child;
+      }
+
+      replaceChild(newChild, oldChild) {
+        const idx = this.childNodes.indexOf(oldChild);
+        if (idx === -1) return oldChild;
+        if (newChild.parentNode) {
+          const oldIdx = newChild.parentNode.childNodes.indexOf(newChild);
+          if (oldIdx >= 0) newChild.parentNode.childNodes.splice(oldIdx, 1);
+        }
+        newChild.parentNode = this;
+        newChild.parentElement = this.nodeType === ELEMENT_NODE ? this : null;
+        newChild.isConnected = this.isConnected;
+        oldChild.parentNode = null;
+        oldChild.parentElement = null;
+        oldChild.isConnected = false;
+        this.childNodes[idx] = newChild;
+        return oldChild;
+      }
+
+      removeChild(child) {
+        const idx = this.childNodes.indexOf(child);
+        if (idx >= 0) {
+          this.childNodes.splice(idx, 1);
+          child.parentNode = null;
+          child.parentElement = null;
+          child.isConnected = false;
+        }
+        return child;
+      }
+
+      remove() {
+        if (this.parentNode) {
+          this.parentNode.removeChild(this);
+        }
+      }
+
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      }
+    }
+
+    class MockText extends MockNode {
+      constructor(value) {
+        super(TEXT_NODE);
+        this.nodeValue = String(value);
+      }
+
+      get textContent() {
+        return this.nodeValue;
+      }
+    }
+
+    class MockElement extends MockNode {
+      constructor(tagName, dataset = {}) {
+        super(ELEMENT_NODE);
+        this.tagName = tagName.toUpperCase();
+        this.dataset = { ...dataset };
+        this.attributes = new Map();
+        this.listeners = new Map();
+        this.disabled = false;
+        this.className = '';
+      }
+
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(fn);
+      }
+
+      removeEventListener(type, fn) {
+        this.listeners.get(type)?.delete(fn);
+      }
+
+      dispatchEvent(type, event = {}) {
+        const handlers = this.listeners.get(type);
+        if (!handlers) return;
+        for (const fn of handlers) fn(event);
+      }
+
+      setAttribute(k, v) {
+        this.attributes.set(k, String(v));
+      }
+
+      getAttribute(k) {
+        return this.attributes.get(k) ?? null;
+      }
+
+      querySelector(selector) {
+        const tag = selector.toUpperCase();
+        const walk = (node) => {
+          for (const child of node.childNodes) {
+            if (child.nodeType === ELEMENT_NODE) {
+              if (child.tagName === tag) return child;
+              const found = walk(child);
+              if (found) return found;
+            }
+          }
+          return null;
+        };
+        return walk(this);
+      }
+
+      querySelectorAll() {
+        return [];
+      }
+
+      focus() {
+        doc.activeElement = this;
+      }
+
+      get textContent() {
+        let out = '';
+        const walk = (n) => {
+          if (n.nodeType === TEXT_NODE) {
+            out += n.nodeValue;
+          } else {
+            for (const c of n.childNodes) walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      }
+
+      set textContent(val) {
+        this.childNodes = [];
+        if (val) {
+          this.appendChild(new MockText(val));
+        }
+      }
+
+      get innerHTML() {
+        const serialize = (n) => {
+          if (n.nodeType === TEXT_NODE) {
+            return n.nodeValue
+              .replace(/&/g, '&amp;')
+              .replace(/</g, '&lt;')
+              .replace(/>/g, '&gt;');
+          }
+          const tag = n.tagName.toLowerCase();
+          if (tag === 'br') return '<br>';
+          const cls = n.className ? ` class="${n.className}"` : '';
+          return `<${tag}${cls}>${n.childNodes.map(serialize).join('')}</${tag}>`;
+        };
+        return this.childNodes.map(serialize).join('');
+      }
+
+      set innerHTML(html) {
+        this.childNodes = [];
+        if (!html) return;
+        const stack = [this];
+        const tokenRe = /<(\/?)([a-z0-9]+)(?:\s+class="([^"]*)")?\s*\/?>|([^<]+)/gi;
+        let m;
+        while ((m = tokenRe.exec(html)) !== null) {
+          if (m[4] !== undefined) {
+            const text = m[4]
+              .replace(/&nbsp;/gi, '\u00A0')
+              .replace(/&lt;/g, '<')
+              .replace(/&gt;/g, '>')
+              .replace(/&amp;/g, '&');
+            stack[stack.length - 1].appendChild(new MockText(text));
+          } else if (m[1] === '/') {
+            if (stack.length > 1) stack.pop();
+          } else {
+            const el = new MockElement(m[2]);
+            if (m[3]) el.className = m[3];
+            el.ownerDocument = doc;
+            stack[stack.length - 1].appendChild(el);
+            if (m[2].toLowerCase() !== 'br') {
+              stack.push(el);
+            }
+          }
+        }
+      }
+    }
+
+    class MockRange {
+      constructor() {
+        this.startContainer = null;
+        this.startOffset = 0;
+        this.endContainer = null;
+        this.endOffset = 0;
+        this.root = null;
+      }
+
+      get collapsed() {
+        return this.startContainer === this.endContainer && this.startOffset === this.endOffset;
+      }
+
+      selectNodeContents(node) {
+        this.root = node;
+        this.startContainer = node;
+        this.startOffset = 0;
+        this.endContainer = node;
+        this.endOffset = node.childNodes.length;
+      }
+
+      setStart(node, offset) {
+        this.startContainer = node;
+        this.startOffset = offset;
+      }
+
+      setEnd(node, offset) {
+        this.endContainer = node;
+        this.endOffset = offset;
+      }
+
+      collapse(toStart) {
+        if (toStart) {
+          this.endContainer = this.startContainer;
+          this.endOffset = this.startOffset;
+        } else {
+          this.startContainer = this.endContainer;
+          this.startOffset = this.endOffset;
+        }
+      }
+
+      toString() {
+        if (!this.root) return '';
+        let out = '';
+        let stopped = false;
+        const walk = (n) => {
+          if (stopped) return;
+          if (n === this.endContainer) {
+            if (n.nodeType === TEXT_NODE) {
+              out += n.nodeValue.slice(0, this.endOffset);
+            }
+            stopped = true;
+            return;
+          }
+          if (n.nodeType === TEXT_NODE) {
+            out += n.nodeValue;
+          } else {
+            for (const c of n.childNodes) {
+              walk(c);
+              if (stopped) return;
+            }
+          }
+        };
+        walk(this.root);
+        return out;
+      }
+    }
+
+    let activeRange = null;
+    const selection = {
+      get rangeCount() {
+        return activeRange ? 1 : 0;
+      },
+      get isCollapsed() {
+        return activeRange ? activeRange.collapsed : true;
+      },
+      get anchorNode() {
+        return activeRange ? activeRange.startContainer : null;
+      },
+      get anchorOffset() {
+        return activeRange ? activeRange.startOffset : 0;
+      },
+      get focusNode() {
+        return activeRange ? activeRange.endContainer : null;
+      },
+      get focusOffset() {
+        return activeRange ? activeRange.endOffset : 0;
+      },
+      getRangeAt() {
+        return activeRange;
+      },
+      removeAllRanges() {
+        activeRange = null;
+      },
+      addRange(r) {
+        activeRange = r;
+      },
+    };
+
+    const doc = {
+      activeElement: null,
+      listeners: new Map(),
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        this.listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(type, event = {}) {
+        const handlers = this.listeners.get(type);
+        if (!handlers) return;
+        for (const fn of handlers) fn(event);
+      },
+      createElement(tag) {
+        const el = new MockElement(tag);
+        el.ownerDocument = doc;
+        return el;
+      },
+      createTextNode(text) {
+        const tn = new MockText(text);
+        tn.ownerDocument = doc;
+        return tn;
+      },
+      createRange() {
+        return new MockRange();
+      },
+      createTreeWalker(root, whatToShow) {
+        const showText = whatToShow === 4;
+        const stack = root ? [...root.childNodes].reverse() : [];
+        return {
+          nextNode() {
+            while (stack.length > 0) {
+              const node = stack.pop();
+              if (node.nodeType === TEXT_NODE) {
+                if (showText) return node;
+              } else if (node.childNodes && node.childNodes.length > 0) {
+                for (let i = node.childNodes.length - 1; i >= 0; i -= 1) {
+                  stack.push(node.childNodes[i]);
+                }
+              }
+            }
+            return null;
+          },
+        };
+      },
+      getSelection() {
+        return selection;
+      },
+      queryCommandState(cmd) {
+        return Boolean(commandStates[cmd]);
+      },
+      execCommand(cmd) {
+        executedCommands.push(cmd);
+        if (cmd === 'insertUnorderedList') {
+          commandStates.insertUnorderedList = !commandStates.insertUnorderedList;
+          return true;
+        }
+        return false;
+      },
+    };
+
+    function setCaret(node, offset) {
+      const r = new MockRange();
+      r.setStart(node, offset);
+      r.collapse(true);
+      activeRange = r;
+    }
+
+    return { doc, selection, setCaret, executedCommands, commandStates };
+  }
+
+  function withListEditor(fn) {
+    const prevDoc = globalThis.document;
+    const prevNode = globalThis.Node;
+    const prevNodeFilter = globalThis.NodeFilter;
+    const env = createListMockDom();
+
+    globalThis.document = env.doc;
+    globalThis.Node = { ELEMENT_NODE, TEXT_NODE };
+    globalThis.NodeFilter = { SHOW_TEXT: 4 };
+
+    const titleEl = env.doc.createElement('div');
+    const editorEl = env.doc.createElement('div');
+    const listBtn = env.doc.createElement('button');
+    listBtn.dataset.command = 'insertUnorderedList';
+    listBtn.setAttribute('aria-pressed', 'false');
+    const undoBtn = env.doc.createElement('button');
+    undoBtn.dataset.command = 'undo';
+    const redoBtn = env.doc.createElement('button');
+    redoBtn.dataset.command = 'redo';
+
+    let changeCount = 0;
+    const controller = createEditorController({
+      titleEl,
+      editorEl,
+      toolbarButtons: [listBtn, undoBtn, redoBtn],
+      headingMenuEl: null,
+      onChange: () => {
+        changeCount += 1;
+      },
+    });
+
+    try {
+      return fn({
+        ...env,
+        titleEl,
+        editorEl,
+        listBtn,
+        undoBtn,
+        redoBtn,
+        controller,
+        getChangeCount: () => changeCount,
+      });
+    } finally {
+      controller.destroy();
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+      if (prevNode === undefined) delete globalThis.Node;
+      else globalThis.Node = prevNode;
+      if (prevNodeFilter === undefined) delete globalThis.NodeFilter;
+      else globalThis.NodeFilter = prevNodeFilter;
+    }
+  }
+
+  it('converts "- " and "* " at start of paragraph or bare root text into <ul><li>, preserves trailing text & caret, and supports undo/redo', () => {
+    withListEditor(({ editorEl, controller, setCaret, selection }) => {
+      // 1. "- " with trailing text in <p>
+      controller.load({ title: 'T', html: '<p>- Verkefni</p>' });
+      const textNode = editorEl.firstChild.firstChild;
+      setCaret(textNode, 2);
+      editorEl.dispatchEvent('input');
+
+      assert.equal(editorEl.innerHTML, '<ul><li>Verkefni</li></ul>');
+      assert.equal(selection.anchorNode.nodeValue, 'Verkefni');
+      assert.equal(selection.anchorOffset, 0);
+
+      // Ctrl+Z reverses list conversion cleanly
+      controller.undo();
+      assert.equal(editorEl.innerHTML, '<p>- Verkefni</p>');
+      controller.redo();
+      assert.equal(editorEl.innerHTML, '<ul><li>Verkefni</li></ul>');
+
+      // 2. "* " with empty remainder in <p>
+      controller.load({ title: 'T', html: '<p>* </p>' });
+      setCaret(editorEl.firstChild.firstChild, 2);
+      editorEl.dispatchEvent('input');
+      assert.equal(editorEl.innerHTML, '<ul><li><br></li></ul>');
+      assert.equal(selection.anchorNode.tagName, 'LI');
+      assert.equal(selection.anchorOffset, 0);
+
+      // 3. Bare root text with non-breaking space
+      controller.load({ title: 'T', html: '' });
+      const bare = editorEl.ownerDocument.createTextNode('-\u00A0Grunnur');
+      const trailingP = editorEl.ownerDocument.createElement('p');
+      trailingP.textContent = 'Næsta';
+      editorEl.appendChild(bare);
+      editorEl.appendChild(trailingP);
+      setCaret(bare, 5);
+      editorEl.dispatchEvent('input');
+
+      assert.equal(editorEl.innerHTML, '<ul><li>Grunnur</li></ul><p>Næsta</p>');
+      assert.equal(selection.anchorNode.nodeValue, 'Grunnur');
+      assert.equal(selection.anchorOffset, 3);
+    });
+  });
+
+  it('does not convert "- " or "* " inside existing <li> or headings', () => {
+    withListEditor(({ editorEl, controller, setCaret }) => {
+      controller.load({ title: 'T', html: '<ul><li>- Ekki breyta</li></ul>' });
+      setCaret(editorEl.firstChild.firstChild.firstChild, 2);
+      editorEl.dispatchEvent('input');
+      assert.equal(editorEl.innerHTML, '<ul><li>- Ekki breyta</li></ul>');
+
+      controller.load({ title: 'T', html: '<h2>* Fyrirsögn</h2>' });
+      setCaret(editorEl.firstChild.firstChild, 2);
+      editorEl.dispatchEvent('input');
+      assert.equal(editorEl.innerHTML, '<h2>* Fyrirsögn</h2>');
+    });
+  });
+
+  it('toggles bulleted list on Ctrl+Shift+8 / Cmd+Shift+8 across key/code variants and updates #btn-list aria-pressed and title', () => {
+    withListEditor(({ editorEl, listBtn, controller, setCaret, executedCommands }) => {
+      controller.load({ title: 'T', html: '<p>Texti</p>' });
+      setCaret(editorEl.firstChild.firstChild, 2);
+
+      const variants = [
+        { ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, key: '8', code: 'Digit8' },
+        { ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, key: '*', code: 'Digit8' },
+        { ctrlKey: false, shiftKey: true, altKey: false, metaKey: true, key: '(', code: 'Digit8' },
+      ];
+
+      let expectedPressed = false;
+      for (const init of variants) {
+        let prevented = false;
+        editorEl.dispatchEvent('keydown', {
+          ...init,
+          preventDefault() {
+            prevented = true;
+          },
+        });
+        expectedPressed = !expectedPressed;
+        assert.equal(prevented, true);
+        assert.equal(listBtn.getAttribute('aria-pressed'), expectedPressed ? 'true' : 'false');
+      }
+
+      assert.deepEqual(
+        executedCommands.filter((c) => c === 'insertUnorderedList'),
+        ['insertUnorderedList', 'insertUnorderedList', 'insertUnorderedList'],
+      );
+    });
+
+    const html = fs.readFileSync(path.join(repoRoot, 'sidepanel/index.html'), 'utf8');
+    assert.match(
+      html,
+      /<button[^>]*id="btn-list"[^>]*title="Atriðalisti \(Ctrl\+Shift\+8\)"/,
+      '#btn-list must expose Ctrl+Shift+8 in its title attribute',
+    );
+  });
+
+  it('indents with Tab up to 3 levels, outdents with Shift+Tab, converts top-level <li> to <p>, and supports undo/redo', () => {
+    withListEditor(({ editorEl, controller, setCaret, selection }) => {
+      controller.load({
+        title: 'T',
+        html: '<ul><li>Fyrsta</li><li>Annað</li><li>Þriðja</li></ul>',
+      });
+
+      // Tab on first <li> is a no-op structurally but prevents default focus blur
+      const firstLiText = editorEl.firstChild.childNodes[0].firstChild;
+      setCaret(firstLiText, 2);
+      let prevented = false;
+      editorEl.dispatchEvent('keydown', {
+        key: 'Tab',
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        preventDefault() {
+          prevented = true;
+        },
+      });
+      assert.equal(prevented, true);
+      assert.equal(editorEl.innerHTML, '<ul><li>Fyrsta</li><li>Annað</li><li>Þriðja</li></ul>');
+
+      // Tab on second <li> nests it under first <li> and preserves caret
+      const secondLiText = editorEl.firstChild.childNodes[1].firstChild;
+      setCaret(secondLiText, 3);
+      editorEl.dispatchEvent('keydown', {
+        key: 'Tab',
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        preventDefault() {},
+      });
+      assert.equal(
+        editorEl.innerHTML,
+        '<ul><li>Fyrsta<ul><li>Annað</li></ul></li><li>Þriðja</li></ul>',
+      );
+      assert.equal(selection.anchorNode, secondLiText);
+      assert.equal(selection.anchorOffset, 3);
+
+      // Undo/redo restores flat and nested states
+      controller.undo();
+      assert.equal(editorEl.innerHTML, '<ul><li>Fyrsta</li><li>Annað</li><li>Þriðja</li></ul>');
+      controller.redo();
+      assert.equal(
+        editorEl.innerHTML,
+        '<ul><li>Fyrsta<ul><li>Annað</li></ul></li><li>Þriðja</li></ul>',
+      );
+
+      // Nest third item twice to reach depth 3, then verify 4th level is blocked
+      const thirdLiText = editorEl.firstChild.childNodes[1].firstChild;
+      setCaret(thirdLiText, 2);
+      const dispatchTab = (shiftKey = false) => {
+        editorEl.dispatchEvent('keydown', {
+          key: 'Tab',
+          shiftKey,
+          ctrlKey: false,
+          metaKey: false,
+          altKey: false,
+          preventDefault() {},
+        });
+      };
+      dispatchTab(false); // depth 2 under Fyrsta (after Annað)
+      assert.equal(
+        editorEl.innerHTML,
+        '<ul><li>Fyrsta<ul><li>Annað</li><li>Þriðja</li></ul></li></ul>',
+      );
+      dispatchTab(false); // depth 3 under Annað
+      assert.equal(
+        editorEl.innerHTML,
+        '<ul><li>Fyrsta<ul><li>Annað<ul><li>Þriðja</li></ul></li></ul></li></ul>',
+      );
+      dispatchTab(false); // depth 3 max -> no-op
+      assert.equal(
+        editorEl.innerHTML,
+        '<ul><li>Fyrsta<ul><li>Annað<ul><li>Þriðja</li></ul></li></ul></li></ul>',
+      );
+
+      // Shift+Tab lifts from depth 3 -> depth 2
+      dispatchTab(true);
+      assert.equal(
+        editorEl.innerHTML,
+        '<ul><li>Fyrsta<ul><li>Annað</li><li>Þriðja</li></ul></li></ul>',
+      );
+
+      // Shift+Tab on Annað lifts Annað and its following sibling Þriðja to top-level <ul>
+      const secondLiAfter = editorEl.firstChild.firstChild.childNodes[1].childNodes[0].firstChild;
+      setCaret(secondLiAfter, 1);
+      dispatchTab(true);
+      assert.equal(
+        editorEl.innerHTML,
+        '<ul><li>Fyrsta</li><li>Annað</li><li>Þriðja</li></ul>',
+      );
+      assert.equal(selection.anchorNode, secondLiAfter);
+      assert.equal(selection.anchorOffset, 1);
+
+      // Shift+Tab on middle top-level <li> converts it to <p> and splits list cleanly
+      dispatchTab(true);
+      assert.equal(
+        editorEl.innerHTML,
+        '<ul><li>Fyrsta</li></ul><p>Annað</p><ul><li>Þriðja</li></ul>',
+      );
+      assert.equal(selection.anchorNode, secondLiAfter);
+      assert.equal(selection.anchorOffset, 1);
+
+      // Shift+Tab on sole top-level <li> converts it to <p> and removes empty <ul>
+      controller.load({ title: 'T', html: '<ul><li>Eina</li></ul>' });
+      const soleText = editorEl.firstChild.firstChild.firstChild;
+      setCaret(soleText, 2);
+      dispatchTab(true);
+      assert.equal(editorEl.innerHTML, '<p>Eina</p>');
+      assert.equal(selection.anchorNode, soleText);
+      assert.equal(selection.anchorOffset, 2);
+    });
+  });
+
+  it('leaves Tab focus navigation and data-keyboard-focus unchanged outside <li>', () => {
+    withListEditor(({ doc, editorEl, titleEl, controller, setCaret }) => {
+      controller.load({ title: 'T', html: '<p>Venjuleg málsgrein</p>' });
+      setCaret(editorEl.firstChild.firstChild, 4);
+
+      let prevented = false;
+      const tabEvent = {
+        key: 'Tab',
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        preventDefault() {
+          prevented = true;
+        },
+      };
+      doc.dispatchEvent('keydown', tabEvent);
+      editorEl.dispatchEvent('keydown', tabEvent);
+
+      assert.equal(prevented, false, 'Tab outside <li> must not preventDefault');
+      titleEl.dispatchEvent('focus');
+      assert.equal(
+        titleEl.dataset.keyboardFocus,
+        'true',
+        'pendingTabFocus must remain active for focus navigation outside <li>',
+      );
+
+      // Inside <li>, Tab resets pendingTabFocus so data-keyboard-focus does not misfire
+      controller.load({ title: 'T', html: '<ul><li>A</li><li>B</li></ul>' });
+      setCaret(editorEl.firstChild.childNodes[1].firstChild, 1);
+      let listPrevented = false;
+      const listTabEvent = {
+        key: 'Tab',
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        preventDefault() {
+          listPrevented = true;
+        },
+      };
+      doc.dispatchEvent('keydown', listTabEvent);
+      editorEl.dispatchEvent('keydown', listTabEvent);
+      assert.equal(listPrevented, true);
+      titleEl.dispatchEvent('focus');
+      assert.equal(titleEl.dataset.keyboardFocus, undefined);
+    });
+  });
+
+  it('preserves nested <ul> in sanitizeHtml(), indents nested bullets in plain-text export, and defines nested list CSS markers', () => {
+    const nestedHtml =
+      '<ul><li>Yfiratriði<ul><li>Undiratriði<ul><li>Þriðja stig</li></ul></li></ul></li><li>Annað</li></ul>';
+
+    assert.equal(sanitizeHtml(nestedHtml), nestedHtml);
+    assert.equal(
+      extractBodyPlainText(nestedHtml),
+      '• Yfiratriði\n  • Undiratriði\n    • Þriðja stig\n• Annað',
+    );
+    assert.equal(
+      extractPlainText('Listi', nestedHtml),
+      'Listi\n\n• Yfiratriði\n  • Undiratriði\n    • Þriðja stig\n• Annað',
+    );
+
+    const css = fs.readFileSync(path.join(repoRoot, 'sidepanel/styles.css'), 'utf8');
+    assert.match(
+      css,
+      /\.editor-surface\s+ul\s+ul\s*\{[^}]*list-style-type:\s*circle;[^}]*margin-top:\s*var\(--gutter-xs\);[^}]*margin-bottom:\s*0;/s,
+    );
+    assert.match(
+      css,
+      /\.editor-surface\s+ul\s+ul\s+ul\s*\{[^}]*list-style-type:\s*square;/s,
+    );
+  });
+});

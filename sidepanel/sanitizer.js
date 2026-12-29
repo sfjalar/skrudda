@@ -357,11 +357,45 @@ function htmlToBodyText(html) {
   const safe = sanitizeHtml(html);
   if (!safe) return '';
 
-  const withBreaks = safe
-    .replace(/<br>/gi, '\n')
-    .replace(/<li>/gi, '• ')
-    .replace(/<\/(?:p|h1|h2|h3|li|ul)>/gi, '\n')
-    .replace(/<[^>]*>/g, '');
+  let withBreaks = '';
+  let ulDepth = 0;
+  const tokenRe = /<(\/?)([a-z0-9]+)(?:[^>]*)>|([^<]+)/gi;
+  let match;
+
+  while ((match = tokenRe.exec(safe)) !== null) {
+    if (match[3] !== undefined) {
+      withBreaks += match[3];
+      continue;
+    }
+
+    const isClosing = match[1] === '/';
+    const tag = match[2].toLowerCase();
+
+    if (!isClosing) {
+      if (tag === 'br') {
+        withBreaks += '\n';
+      } else if (tag === 'ul') {
+        if (ulDepth >= 1 && withBreaks.length > 0 && !withBreaks.endsWith('\n')) {
+          withBreaks += '\n';
+        }
+        ulDepth += 1;
+      } else if (tag === 'li') {
+        const indent = ulDepth > 1 ? '  '.repeat(ulDepth - 1) : '';
+        withBreaks += `${indent}• `;
+      }
+    } else if (tag === 'ul') {
+      ulDepth = Math.max(0, ulDepth - 1);
+      if (ulDepth === 0) {
+        withBreaks += '\n';
+      }
+    } else if (tag === 'li') {
+      if (!withBreaks.endsWith('\n')) {
+        withBreaks += '\n';
+      }
+    } else if (tag === 'p' || tag === 'h1' || tag === 'h2' || tag === 'h3') {
+      withBreaks += '\n';
+    }
+  }
 
   const decoded = decodeHtmlEntities(withBreaks).replace(/\r\n?/g, '\n');
 
