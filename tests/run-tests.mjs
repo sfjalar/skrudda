@@ -59,7 +59,7 @@ import {
   onNotebooksChanged,
   onSortModeChanged,
 } from '../sidepanel/storage.js';
-import { ICON_PATHS } from '../sidepanel/icons.js';
+import { ICON_PATHS, createIcon } from '../sidepanel/icons.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -4051,5 +4051,636 @@ describe('editor.js — Markdown list triggers, Ctrl+Shift+8 shortcut, Tab nesti
       css,
       /\.editor-surface\s+ul\s+ul\s+ul\s*\{[^}]*list-style-type:\s*square;/s,
     );
+  });
+});
+
+// =============================================================================
+// 15. Keyed Overview Card Reconciliation, Icon Caching & CSS Containment
+// =============================================================================
+
+describe('Overview keyed card reconciliation, icon caching & CSS containment', () => {
+  const ELEMENT_NODE = 1;
+  const TEXT_NODE = 3;
+  const FRAGMENT_NODE = 11;
+
+  function createOverviewMockDom() {
+    let docRef = null;
+    let createElementNsCalls = 0;
+
+    function parseClassList(el) {
+      const tokens = () => (el.className ? el.className.trim().split(/\s+/).filter(Boolean) : []);
+      return {
+        contains(cls) {
+          return tokens().includes(cls);
+        },
+        add(...names) {
+          const set = new Set(tokens());
+          for (const n of names) set.add(n);
+          el.className = Array.from(set).join(' ');
+        },
+        remove(...names) {
+          const set = new Set(tokens());
+          for (const n of names) set.delete(n);
+          el.className = Array.from(set).join(' ');
+        },
+      };
+    }
+
+    function detach(node) {
+      const parent = node.parentNode;
+      if (!parent) return;
+      const idx = parent.childNodes.indexOf(node);
+      if (idx >= 0) parent.childNodes.splice(idx, 1);
+      node.parentNode = null;
+    }
+
+    function matchesSimpleSelector(el, selector) {
+      if (!el || el.nodeType !== ELEMENT_NODE) return false;
+      const trimmed = selector.trim();
+      if (trimmed.startsWith('.')) {
+        return el.classList.contains(trimmed.slice(1));
+      }
+      const attrMatch = trimmed.match(/^([a-z0-9-]+)?\[([a-z0-9-]+)(?:="([^"]*)")?\]$/i);
+      if (attrMatch) {
+        const [, tag, attr, val] = attrMatch;
+        if (tag && el.tagName.toLowerCase() !== tag.toLowerCase()) return false;
+        const actual = el.getAttribute(attr);
+        return val === undefined ? actual !== null : actual === val;
+      }
+      return el.tagName.toLowerCase() === trimmed.toLowerCase();
+    }
+
+    class MockNode {
+      constructor(nodeType) {
+        this.nodeType = nodeType;
+        this.parentNode = null;
+        this.childNodes = [];
+        this.ownerDocument = docRef;
+      }
+
+      get firstChild() {
+        return this.childNodes[0] || null;
+      }
+
+      get nextSibling() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.childNodes.indexOf(this);
+        return idx >= 0 ? this.parentNode.childNodes[idx + 1] || null : null;
+      }
+
+      get isConnected() {
+        let cur = this;
+        while (cur) {
+          if (cur === docRef.body) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      }
+
+      appendChild(node) {
+        return this.insertBefore(node, null);
+      }
+
+      insertBefore(node, refNode) {
+        if (node.nodeType === FRAGMENT_NODE) {
+          const children = [...node.childNodes];
+          for (const child of children) {
+            this.insertBefore(child, refNode);
+          }
+          return node;
+        }
+        if (node.parentNode) {
+          detach(node);
+        }
+        node.parentNode = this;
+        if (refNode) {
+          const idx = this.childNodes.indexOf(refNode);
+          if (idx >= 0) {
+            this.childNodes.splice(idx, 0, node);
+            return node;
+          }
+        }
+        this.childNodes.push(node);
+        return node;
+      }
+
+      append(...nodes) {
+        for (const n of nodes) {
+          this.appendChild(n);
+        }
+      }
+
+      replaceChildren(...nodes) {
+        for (const c of [...this.childNodes]) {
+          detach(c);
+        }
+        for (const n of nodes) {
+          this.appendChild(n);
+        }
+      }
+
+      remove() {
+        detach(this);
+      }
+
+      replaceWith(newNode) {
+        if (!this.parentNode) return;
+        const parent = this.parentNode;
+        if (newNode.parentNode) detach(newNode);
+        const idx = parent.childNodes.indexOf(this);
+        if (idx >= 0) {
+          parent.childNodes.splice(idx, 1, newNode);
+          newNode.parentNode = parent;
+          this.parentNode = null;
+        }
+      }
+    }
+
+    class MockFragment extends MockNode {
+      constructor() {
+        super(FRAGMENT_NODE);
+      }
+    }
+
+    class MockElement extends MockNode {
+      constructor(tagName) {
+        super(ELEMENT_NODE);
+        this.tagName = tagName.toUpperCase();
+        this.attributes = new Map();
+        this.dataset = {};
+        this.className = '';
+        this.classList = parseClassList(this);
+        this.hidden = false;
+        this.value = '';
+        this.title = '';
+        this.type = '';
+        this.open = false;
+        this.innerHTML = '';
+        this.style = {};
+        this.scrollTop = 0;
+        this._textContent = '';
+        this.listeners = new Map();
+      }
+
+      get textContent() {
+        if (this.childNodes.length === 0) return this._textContent;
+        return this.childNodes.map((c) => c.textContent || '').join('');
+      }
+
+      set textContent(val) {
+        for (const c of [...this.childNodes]) detach(c);
+        this._textContent = String(val ?? '');
+      }
+
+      get id() {
+        return this.attributes.get('id') || '';
+      }
+
+      set id(val) {
+        this.attributes.set('id', String(val));
+      }
+
+      setAttribute(name, value) {
+        const str = String(value);
+        this.attributes.set(name, str);
+        if (name === 'class') this.className = str;
+        if (name.startsWith('data-')) {
+          const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+          this.dataset[camel] = str;
+        }
+      }
+
+      getAttribute(name) {
+        if (name === 'class') return this.className || this.attributes.get('class') || null;
+        if (name.startsWith('data-')) {
+          const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+          if (camel in this.dataset) return String(this.dataset[camel]);
+        }
+        return this.attributes.has(name) ? this.attributes.get(name) : null;
+      }
+
+      removeAttribute(name) {
+        this.attributes.delete(name);
+      }
+
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(fn);
+      }
+
+      removeEventListener(type, fn) {
+        this.listeners.get(type)?.delete(fn);
+      }
+
+      dispatchEvent(type, event = {}) {
+        const ev = { target: this, preventDefault() {}, ...event };
+        let cur = this;
+        while (cur) {
+          const handlers = cur.listeners?.get(type);
+          if (handlers) {
+            for (const fn of handlers) fn(ev);
+          }
+          cur = cur.parentNode;
+        }
+      }
+
+      focus() {
+        docRef.activeElement = this;
+      }
+
+      showModal() {
+        this.open = true;
+      }
+
+      close() {
+        this.open = false;
+      }
+
+      closest(selector) {
+        let cur = this;
+        while (cur && cur.nodeType === ELEMENT_NODE) {
+          if (matchesSimpleSelector(cur, selector)) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      }
+
+      querySelectorAll(selector) {
+        const results = [];
+        const walk = (node) => {
+          for (const child of node.childNodes) {
+            if (child.nodeType === ELEMENT_NODE) {
+              if (matchesSimpleSelector(child, selector)) results.push(child);
+              walk(child);
+            }
+          }
+        };
+        walk(this);
+        return results;
+      }
+
+      querySelector(selector) {
+        return this.querySelectorAll(selector)[0] || null;
+      }
+
+      cloneNode(deep = false) {
+        const clone = new MockElement(this.tagName);
+        clone.className = this.className;
+        clone.title = this.title;
+        clone.type = this.type;
+        clone._textContent = this._textContent;
+        for (const [k, v] of this.attributes) {
+          clone.attributes.set(k, v);
+        }
+        clone.dataset = { ...this.dataset };
+        if (deep) {
+          for (const child of this.childNodes) {
+            clone.appendChild(child.cloneNode(true));
+          }
+        }
+        return clone;
+      }
+    }
+
+    const elementsById = new Map();
+    const docListeners = new Map();
+
+    const doc = {
+      activeElement: null,
+      visibilityState: 'visible',
+      body: null,
+      createElement(tag) {
+        return new MockElement(tag);
+      },
+      createElementNS(_ns, tag) {
+        createElementNsCalls += 1;
+        return new MockElement(tag);
+      },
+      createDocumentFragment() {
+        return new MockFragment();
+      },
+      getElementById(id) {
+        return elementsById.get(id) || null;
+      },
+      querySelectorAll(selector) {
+        return doc.body.querySelectorAll(selector);
+      },
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        docListeners.get(type)?.delete(fn);
+      },
+      execCommand() {
+        return false;
+      },
+      getSelection() {
+        return { rangeCount: 0, isCollapsed: true, removeAllRanges() {}, addRange() {} };
+      },
+    };
+    docRef = doc;
+    doc.body = new MockElement('body');
+
+    // Register all IDs present in sidepanel/index.html
+    const html = readUtf8('sidepanel', 'index.html');
+    for (const match of html.matchAll(/\bid\s*=\s*["']([^"']+)["']/g)) {
+      const id = match[1];
+      if (!elementsById.has(id)) {
+        const el = new MockElement('div');
+        el.id = id;
+        doc.body.appendChild(el);
+        elementsById.set(id, el);
+      }
+    }
+
+    return {
+      doc,
+      elementsById,
+      getCreateElementNsCalls: () => createElementNsCalls,
+      resetCreateElementNsCalls: () => {
+        createElementNsCalls = 0;
+      },
+    };
+  }
+
+  it('createIcon caches SVG templates per (name, size) and returns distinct cloned nodes', () => {
+    const prevDoc = globalThis.document;
+    const env = createOverviewMockDom();
+    globalThis.document = env.doc;
+
+    try {
+      env.resetCreateElementNsCalls();
+      const first = createIcon('push_pin', 18);
+      const second = createIcon('push_pin', 18);
+      const third = createIcon('push_pin', 18);
+
+      assert.equal(env.getCreateElementNsCalls(), 2, 'should create <svg> and <path> only once per (name, size)');
+      assert.notEqual(first, second, 'each call must return a distinct cloned SVG node');
+      assert.notEqual(second, third);
+      assert.equal(first.getAttribute('width'), '18');
+      assert.equal(first.getAttribute('height'), '18');
+      assert.equal(first.getAttribute('class'), 'icon');
+      assert.equal(first.getAttribute('aria-hidden'), 'true');
+      assert.equal(first.firstChild.getAttribute('d'), ICON_PATHS.push_pin);
+      assert.equal(second.firstChild.getAttribute('d'), ICON_PATHS.push_pin);
+      assert.notEqual(first.firstChild, second.firstChild, 'cloned SVG must have its own <path> node');
+
+      // Different size creates a separate cached template
+      const larger = createIcon('push_pin', 20);
+      const largerAgain = createIcon('push_pin', 20);
+      assert.equal(env.getCreateElementNsCalls(), 4, 'different size should build one additional template');
+      assert.equal(larger.getAttribute('width'), '20');
+      assert.notEqual(larger, largerAgain);
+    } finally {
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+    }
+  });
+
+  it('sidepanel/styles.css applies content-visibility and contain-intrinsic-size to .notebook-card and omits text-wrap: pretty on .notebook-card-title', () => {
+    const stylesCss = readUtf8('sidepanel', 'styles.css');
+
+    const cardRules = getCssRuleBodies(stylesCss, '.notebook-card');
+    assert.ok(cardRules.length > 0, '.notebook-card rule must exist');
+    assert.ok(
+      cardRules.some((body) => /\bcontent-visibility\s*:\s*auto\b/.test(body)),
+      '.notebook-card must declare content-visibility: auto',
+    );
+    assert.ok(
+      cardRules.some((body) => /\bcontain-intrinsic-size\s*:\s*auto\s+94px\b/.test(body)),
+      '.notebook-card must declare contain-intrinsic-size: auto 94px',
+    );
+
+    const titleRules = getCssRuleBodies(stylesCss, '.notebook-card-title');
+    assert.ok(titleRules.length > 0, '.notebook-card-title rule must exist');
+    for (const body of titleRules) {
+      assert.equal(
+        /\btext-wrap\s*:\s*pretty\b/i.test(body),
+        false,
+        '.notebook-card-title must not declare text-wrap: pretty',
+      );
+    }
+  });
+
+  it('reuses keyed <article> nodes across pin, sort, and search, updates h2/h3 on group transitions, preserves copyBtn feedback, and restores pin focus', async () => {
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevNode = globalThis.Node;
+    const prevNavigator = globalThis.navigator;
+    const prevSetTimeout = globalThis.setTimeout;
+    const prevClearTimeout = globalThis.clearTimeout;
+    const prevSetInterval = globalThis.setInterval;
+    const prevClearInterval = globalThis.clearInterval;
+
+    const env = createOverviewMockDom();
+    const pendingTimeouts = new Map();
+    const pendingIntervals = new Map();
+    let nextTimerId = 1;
+
+    const store = new Map();
+    const changeListeners = new Set();
+    const now = Date.now();
+    const initialRecords = [
+      { id: 'nb-1', title: 'Delta', createdAt: now - 4000, updatedAt: now - 1000, pinned: false },
+      { id: 'nb-2', title: 'Beta', createdAt: now - 3000, updatedAt: now - 2000, pinned: false },
+      { id: 'nb-3', title: 'Alfa', createdAt: now - 2000, updatedAt: now - 3000, pinned: false },
+      { id: 'nb-4', title: 'Gamma', createdAt: now - 1000, updatedAt: now - 4000, pinned: false },
+    ];
+    store.set(STORAGE_INDEX_KEY, initialRecords);
+    store.set(getNotebookBodyKey('nb-1'), '<p>Fyrsta efni</p>');
+    store.set(getNotebookBodyKey('nb-2'), '<p>Annað efni</p>');
+    store.set(getNotebookBodyKey('nb-3'), '');
+    store.set(getNotebookBodyKey('nb-4'), '<p>Fjórða efni</p>');
+
+    setStorageAdapter({
+      async get(key) {
+        return store.has(key) ? structuredClone(store.get(key)) : undefined;
+      },
+      async getMany(keys) {
+        const result = {};
+        for (const k of keys) {
+          if (store.has(k)) result[k] = structuredClone(store.get(k));
+        }
+        return result;
+      },
+      async set(key, value) {
+        store.set(key, structuredClone(value));
+      },
+      async remove(key) {
+        store.delete(key);
+      },
+    });
+
+    globalThis.document = env.doc;
+    globalThis.window = {
+      addEventListener() {},
+      removeEventListener() {},
+      scrollTo() {},
+    };
+    globalThis.Node = { ELEMENT_NODE, TEXT_NODE };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          async writeText() {},
+        },
+      },
+    });
+    globalThis.setTimeout = (fn, delay) => {
+      const id = nextTimerId++;
+      pendingTimeouts.set(id, { fn, delay });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      pendingTimeouts.delete(id);
+    };
+    globalThis.setInterval = (fn, delay) => {
+      const id = nextTimerId++;
+      pendingIntervals.set(id, { fn, delay });
+      return id;
+    };
+    globalThis.clearInterval = (id) => {
+      pendingIntervals.delete(id);
+    };
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 12; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    try {
+      await import(`../sidepanel/app.js?reconcile-test=${Date.now()}`);
+      await flushMicrotasks();
+
+      const notebookListEl = env.elementsById.get('notebook-list');
+      const sortSelectEl = env.elementsById.get('sort-select');
+      const searchInput = env.elementsById.get('notebook-search');
+      const searchClearBtn = env.elementsById.get('notebook-search-clear');
+
+      // 1. Initial flat render: 4 cards with H2 headings
+      const initialCards = notebookListEl.querySelectorAll('.notebook-card');
+      assert.equal(initialCards.length, 4);
+      assert.equal(notebookListEl.classList.contains('is-grouped'), false);
+      assert.equal(notebookListEl.getAttribute('role'), 'list');
+
+      const cardById = new Map(initialCards.map((el) => [el.dataset.id, el]));
+      for (const card of initialCards) {
+        assert.equal(card.querySelector('.notebook-card-title').tagName, 'H2');
+      }
+
+      // 2. Pin nb-2 (flat -> grouped): all <article> nodes reused, H2 -> H3, focus stays on pinBtn
+      const nb2PinBtn = cardById.get('nb-2').querySelector('button[data-action="pin"]');
+      nb2PinBtn.focus();
+      assert.equal(env.doc.activeElement, nb2PinBtn);
+      nb2PinBtn.dispatchEvent('click');
+      await flushMicrotasks();
+
+      assert.equal(notebookListEl.classList.contains('is-grouped'), true);
+      assert.equal(notebookListEl.getAttribute('role'), null);
+      const groupedCards = notebookListEl.querySelectorAll('.notebook-card');
+      assert.equal(groupedCards.length, 4);
+      for (const card of groupedCards) {
+        assert.equal(card, cardById.get(card.dataset.id), `card ${card.dataset.id} <article> must be reused on pin`);
+        assert.equal(card.querySelector('.notebook-card-title').tagName, 'H3');
+      }
+      assert.equal(cardById.get('nb-2').dataset.pinned, 'true');
+      assert.equal(env.doc.activeElement, nb2PinBtn, 'keyboard focus must remain on pin button after flat -> grouped pin');
+
+      const [pinnedGroupEl, otherGroupEl] = notebookListEl.childNodes;
+      assert.equal(pinnedGroupEl.className, 'notebook-group');
+      assert.equal(otherGroupEl.className, 'notebook-group');
+
+      // 3. Trigger copy feedback on nb-1, then sort and pin another card during COPY_FEEDBACK_MS
+      const nb1CopyBtn = cardById.get('nb-1').querySelector('button[data-action="copy"]');
+      nb1CopyBtn.dispatchEvent('click');
+      await flushMicrotasks();
+
+      assert.equal(nb1CopyBtn.title, 'Afritað!');
+      assert.equal(nb1CopyBtn.getAttribute('aria-label'), 'Afritað: Delta');
+      assert.equal(nb1CopyBtn.querySelector('path').getAttribute('d'), ICON_PATHS.check);
+
+      // Sort by title while copy feedback is active
+      sortSelectEl.value = 'title';
+      sortSelectEl.dispatchEvent('change');
+      await flushMicrotasks();
+
+      // Persistent group containers and all <article> nodes reused
+      assert.equal(notebookListEl.childNodes[0], pinnedGroupEl, 'pinned group container must be reused');
+      assert.equal(notebookListEl.childNodes[1], otherGroupEl, 'other group container must be reused');
+      const otherIdsAfterSort = otherGroupEl
+        .querySelector('.notebook-group-list')
+        .childNodes.map((c) => c.dataset.id);
+      assert.deepEqual(otherIdsAfterSort, ['nb-3', 'nb-1', 'nb-4']);
+      for (const card of notebookListEl.querySelectorAll('.notebook-card')) {
+        assert.equal(card, cardById.get(card.dataset.id), `card ${card.dataset.id} <article> must be reused on sort`);
+      }
+
+      // Copy feedback must still be intact after sort re-render
+      assert.equal(nb1CopyBtn.title, 'Afritað!');
+      assert.equal(nb1CopyBtn.getAttribute('aria-label'), 'Afritað: Delta');
+      assert.equal(nb1CopyBtn.querySelector('path').getAttribute('d'), ICON_PATHS.check);
+
+      // Fire copy feedback timeout and verify reset
+      for (const [timerId, entry] of [...pendingTimeouts]) {
+        if (entry.delay === 1500) {
+          pendingTimeouts.delete(timerId);
+          entry.fn();
+        }
+      }
+      assert.equal(nb1CopyBtn.title, 'Afrita');
+      assert.equal(nb1CopyBtn.getAttribute('aria-label'), 'Afrita Delta');
+      assert.equal(nb1CopyBtn.querySelector('path').getAttribute('d'), ICON_PATHS.content_copy);
+
+      // 4. Search filtering reuses matching card and detaches/evicts non-matching cards
+      searchInput.value = 'Beta';
+      searchInput.dispatchEvent('input');
+      const filteredCards = notebookListEl.querySelectorAll('.notebook-card');
+      assert.equal(filteredCards.length, 1);
+      assert.equal(filteredCards[0], cardById.get('nb-2'), 'matching card must be reused on search filter');
+      assert.equal(cardById.get('nb-1').isConnected, false, 'non-matching card must be detached');
+
+      // Clear search: nb-2 still reused, evicted cards freshly recreated
+      searchClearBtn.dispatchEvent('click');
+      const restoredCards = notebookListEl.querySelectorAll('.notebook-card');
+      assert.equal(restoredCards.length, 4);
+      const restoredById = new Map(restoredCards.map((el) => [el.dataset.id, el]));
+      assert.equal(restoredById.get('nb-2'), cardById.get('nb-2'), 'previously visible card stays reused');
+      assert.notEqual(restoredById.get('nb-1'), cardById.get('nb-1'), 'evicted card is recreated when re-entering view');
+
+      // 5. Unpin last pinned card (grouped -> flat): all <article> nodes reused, H3 -> H2, focus preserved
+      nb2PinBtn.focus();
+      nb2PinBtn.dispatchEvent('click');
+      await flushMicrotasks();
+
+      assert.equal(notebookListEl.classList.contains('is-grouped'), false);
+      assert.equal(notebookListEl.getAttribute('role'), 'list');
+      const flatCards = notebookListEl.querySelectorAll('.notebook-card');
+      assert.equal(flatCards.length, 4);
+      for (const card of flatCards) {
+        assert.equal(card, restoredById.get(card.dataset.id), `card ${card.dataset.id} <article> must be reused on grouped -> flat`);
+        assert.equal(card.querySelector('.notebook-card-title').tagName, 'H2');
+      }
+      assert.equal(env.doc.activeElement, nb2PinBtn, 'keyboard focus must remain on pin button after grouped -> flat unpin');
+    } finally {
+      pendingTimeouts.clear();
+      pendingIntervals.clear();
+      setStorageAdapter(null);
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+      if (prevNode === undefined) delete globalThis.Node;
+      else globalThis.Node = prevNode;
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: prevNavigator,
+      });
+      globalThis.setTimeout = prevSetTimeout;
+      globalThis.clearTimeout = prevClearTimeout;
+      globalThis.setInterval = prevSetInterval;
+      globalThis.clearInterval = prevClearInterval;
+    }
   });
 });

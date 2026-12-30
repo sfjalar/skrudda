@@ -98,6 +98,11 @@ let isProcessingSaves = false;
 let activeDrainPromise = null;
 
 const cardCopyTimers = new WeakMap();
+const cardCache = new Map();
+const groupSections = {
+  pinned: null,
+  other: null,
+};
 
 const editorController = createEditorController({
   titleEl: noteTitleEl,
@@ -224,10 +229,12 @@ function clearSearch({ focusInput = false } = {}) {
   }
 }
 
-function createNotebookCard(notebook, { headingTag = 'h2' } = {}) {
+function createNotebookCardRecord(notebook, headingTag = 'h2') {
   const displayTitle = notebook.title || DEFAULT_TITLE;
   const isPinned = notebook.pinned === true;
-  const previewText = getNotebookPreview(notebook.html);
+  const html = notebook.html ?? '';
+  const previewText = getNotebookPreview(html);
+  const timeText = formatRelativeTime(notebook.updatedAt);
 
   const article = document.createElement('article');
   article.className = isPinned ? 'notebook-card notebook-card-pinned' : 'notebook-card';
@@ -245,10 +252,11 @@ function createNotebookCard(notebook, { headingTag = 'h2' } = {}) {
 
   const timeEl = document.createElement('p');
   timeEl.className = 'notebook-card-time';
-  timeEl.textContent = formatRelativeTime(notebook.updatedAt);
+  timeEl.textContent = timeText;
 
+  let previewEl = null;
   if (previewText) {
-    const previewEl = document.createElement('p');
+    previewEl = document.createElement('p');
     previewEl.className = 'notebook-card-preview';
     previewEl.textContent = previewText;
     mainBtn.append(titleEl, previewEl, timeEl);
@@ -294,29 +302,181 @@ function createNotebookCard(notebook, { headingTag = 'h2' } = {}) {
 
   actionsDiv.append(pinBtn, duplicateBtn, copyBtn, deleteBtn);
   article.append(mainBtn, actionsDiv);
-  return article;
+
+  return {
+    id: notebook.id,
+    article,
+    mainBtn,
+    titleEl,
+    previewEl,
+    timeEl,
+    pinBtn,
+    duplicateBtn,
+    copyBtn,
+    deleteBtn,
+    headingTag,
+    displayTitle,
+    isPinned,
+    html,
+    previewText,
+    timeText,
+  };
 }
 
-function createGroupSection(headingId, label, items) {
-  const group = document.createElement('div');
-  group.className = 'notebook-group';
+function syncNotebookCardRecord(record, notebook, headingTag) {
+  const displayTitle = notebook.title || DEFAULT_TITLE;
+  const isPinned = notebook.pinned === true;
+  const html = notebook.html ?? '';
+  const timeText = formatRelativeTime(notebook.updatedAt);
 
-  const heading = document.createElement('h2');
-  heading.id = headingId;
-  heading.className = 'notebook-group-title';
-  heading.textContent = label;
+  const titleChanged = record.displayTitle !== displayTitle;
+  const pinnedChanged = record.isPinned !== isPinned;
 
-  const list = document.createElement('div');
-  list.className = 'notebook-group-list';
-  list.setAttribute('role', 'list');
-  list.setAttribute('aria-labelledby', headingId);
-
-  for (const notebook of items) {
-    list.appendChild(createNotebookCard(notebook, { headingTag: 'h3' }));
+  if (pinnedChanged) {
+    record.article.className = isPinned ? 'notebook-card notebook-card-pinned' : 'notebook-card';
+    record.article.dataset.pinned = isPinned ? 'true' : 'false';
+    record.pinBtn.setAttribute('aria-pressed', isPinned ? 'true' : 'false');
+    record.pinBtn.title = isPinned ? 'Losa' : 'Festa';
+    record.pinBtn.replaceChildren(createIcon(isPinned ? 'push_pin' : 'push_pin_outline', 18));
   }
 
-  group.append(heading, list);
-  return group;
+  if (record.headingTag !== headingTag) {
+    const nextTitleEl = document.createElement(headingTag);
+    nextTitleEl.className = 'notebook-card-title';
+    nextTitleEl.textContent = displayTitle;
+    record.titleEl.replaceWith(nextTitleEl);
+    record.titleEl = nextTitleEl;
+    record.headingTag = headingTag;
+  } else if (titleChanged) {
+    record.titleEl.textContent = displayTitle;
+  }
+
+  if (record.html !== html) {
+    const previewText = getNotebookPreview(html);
+    record.html = html;
+    if (record.previewText !== previewText) {
+      if (previewText) {
+        if (!record.previewEl) {
+          const previewEl = document.createElement('p');
+          previewEl.className = 'notebook-card-preview';
+          previewEl.textContent = previewText;
+          record.mainBtn.insertBefore(previewEl, record.timeEl);
+          record.previewEl = previewEl;
+        } else {
+          record.previewEl.textContent = previewText;
+        }
+      } else if (record.previewEl) {
+        record.previewEl.remove();
+        record.previewEl = null;
+      }
+      record.previewText = previewText;
+    }
+  }
+
+  if (record.timeText !== timeText) {
+    record.timeEl.textContent = timeText;
+    record.timeText = timeText;
+  }
+
+  if (pinnedChanged || titleChanged) {
+    record.pinBtn.setAttribute(
+      'aria-label',
+      isPinned ? `Losa ${displayTitle}` : `Festa ${displayTitle}`,
+    );
+  }
+
+  if (titleChanged) {
+    record.duplicateBtn.setAttribute('aria-label', `Tvöfalda ${displayTitle}`);
+    const isCopyFeedbackActive = cardCopyTimers.has(record.copyBtn);
+    record.copyBtn.setAttribute(
+      'aria-label',
+      isCopyFeedbackActive ? `Afritað: ${displayTitle}` : `Afrita ${displayTitle}`,
+    );
+    record.deleteBtn.setAttribute('aria-label', `Eyða ${displayTitle}`);
+  }
+
+  record.displayTitle = displayTitle;
+  record.isPinned = isPinned;
+}
+
+function getOrSyncCardArticle(notebook, headingTag) {
+  let record = cardCache.get(notebook.id);
+  if (!record) {
+    record = createNotebookCardRecord(notebook, headingTag);
+    cardCache.set(notebook.id, record);
+  } else {
+    syncNotebookCardRecord(record, notebook, headingTag);
+  }
+  return record.article;
+}
+
+function getGroupSection(key, headingId, label) {
+  let section = groupSections[key];
+  if (!section) {
+    const group = document.createElement('div');
+    group.className = 'notebook-group';
+
+    const heading = document.createElement('h2');
+    heading.id = headingId;
+    heading.className = 'notebook-group-title';
+    heading.textContent = label;
+
+    const list = document.createElement('div');
+    list.className = 'notebook-group-list';
+    list.setAttribute('role', 'list');
+    list.setAttribute('aria-labelledby', headingId);
+
+    group.append(heading, list);
+    section = { group, heading, list };
+    groupSections[key] = section;
+  }
+  return section;
+}
+
+function reconcileChildren(container, desiredNodes) {
+  if (desiredNodes.length === 0) {
+    if (container.firstChild) {
+      container.replaceChildren();
+    }
+    return;
+  }
+
+  if (!container.firstChild) {
+    const fragment = document.createDocumentFragment();
+    for (const node of desiredNodes) {
+      fragment.appendChild(node);
+    }
+    container.appendChild(fragment);
+    return;
+  }
+
+  const desiredSet = new Set(desiredNodes);
+  let child = container.firstChild;
+  while (child) {
+    const next = child.nextSibling;
+    if (!desiredSet.has(child)) {
+      child.remove();
+    }
+    child = next;
+  }
+
+  if (!container.firstChild) {
+    const fragment = document.createDocumentFragment();
+    for (const node of desiredNodes) {
+      fragment.appendChild(node);
+    }
+    container.appendChild(fragment);
+    return;
+  }
+
+  let cursor = container.firstChild;
+  for (const node of desiredNodes) {
+    if (node === cursor) {
+      cursor = cursor.nextSibling;
+    } else {
+      container.insertBefore(node, cursor);
+    }
+  }
 }
 
 function renderOverview() {
@@ -339,38 +499,90 @@ function renderOverview() {
     searchEmptyBodyEl.textContent = `Engin minnisbók passar við „${searchQuery.trim()}“.`;
   }
 
-  const pinnedNotebooks = visibleNotebooks.filter((nb) => nb.pinned === true);
-  const unpinnedNotebooks = visibleNotebooks.filter((nb) => nb.pinned !== true);
+  const visibleIds = new Set();
+  for (const notebook of visibleNotebooks) {
+    visibleIds.add(notebook.id);
+  }
 
-  const fragment = document.createDocumentFragment();
+  for (const [id, record] of cardCache) {
+    if (!visibleIds.has(id)) {
+      const timer = cardCopyTimers.get(record.copyBtn);
+      if (timer) {
+        clearTimeout(timer);
+        cardCopyTimers.delete(record.copyBtn);
+      }
+      record.article.remove();
+      cardCache.delete(id);
+    }
+  }
+
+  if (visibleNotebooks.length === 0) {
+    notebookListEl.classList.remove('is-grouped');
+    notebookListEl.setAttribute('role', 'list');
+    reconcileChildren(notebookListEl, []);
+    if (groupSections.pinned) {
+      reconcileChildren(groupSections.pinned.list, []);
+    }
+    if (groupSections.other) {
+      reconcileChildren(groupSections.other.list, []);
+    }
+    return;
+  }
+
+  const pinnedNotebooks = [];
+  const unpinnedNotebooks = [];
+  for (const nb of visibleNotebooks) {
+    if (nb.pinned === true) {
+      pinnedNotebooks.push(nb);
+    } else {
+      unpinnedNotebooks.push(nb);
+    }
+  }
+
   if (pinnedNotebooks.length === 0) {
     notebookListEl.classList.remove('is-grouped');
     notebookListEl.setAttribute('role', 'list');
-    for (const notebook of visibleNotebooks) {
-      fragment.appendChild(createNotebookCard(notebook, { headingTag: 'h2' }));
+    const desiredCards = visibleNotebooks.map((nb) => getOrSyncCardArticle(nb, 'h2'));
+    reconcileChildren(notebookListEl, desiredCards);
+    if (groupSections.pinned) {
+      reconcileChildren(groupSections.pinned.list, []);
+    }
+    if (groupSections.other) {
+      reconcileChildren(groupSections.other.list, []);
     }
   } else {
     notebookListEl.classList.add('is-grouped');
     notebookListEl.removeAttribute('role');
-    fragment.appendChild(createGroupSection('group-heading-pinned', 'Fest', pinnedNotebooks));
-    if (unpinnedNotebooks.length > 0) {
-      fragment.appendChild(createGroupSection('group-heading-other', 'Aðrar', unpinnedNotebooks));
-    }
-  }
 
-  notebookListEl.replaceChildren(fragment);
+    const pinnedSection = getGroupSection('pinned', 'group-heading-pinned', 'Fest');
+    const pinnedCards = pinnedNotebooks.map((nb) => getOrSyncCardArticle(nb, 'h3'));
+    reconcileChildren(pinnedSection.list, pinnedCards);
+
+    const desiredGroups = [pinnedSection.group];
+    if (unpinnedNotebooks.length > 0) {
+      const otherSection = getGroupSection('other', 'group-heading-other', 'Aðrar');
+      const unpinnedCards = unpinnedNotebooks.map((nb) => getOrSyncCardArticle(nb, 'h3'));
+      reconcileChildren(otherSection.list, unpinnedCards);
+      desiredGroups.push(otherSection.group);
+    } else if (groupSections.other) {
+      reconcileChildren(groupSections.other.list, []);
+    }
+
+    reconcileChildren(notebookListEl, desiredGroups);
+  }
 }
 
 function refreshOverviewTimestamps() {
   if (viewOverview.hidden) return;
   const byId = new Map(notebooks.map((nb) => [nb.id, nb]));
-  const cards = notebookListEl.querySelectorAll('.notebook-card');
-  for (const card of cards) {
-    const nb = byId.get(card.dataset.id);
+  for (const [id, record] of cardCache) {
+    if (!record.article.isConnected) continue;
+    const nb = byId.get(id);
     if (!nb) continue;
-    const timeEl = card.querySelector('.notebook-card-time');
-    if (timeEl) {
-      timeEl.textContent = formatRelativeTime(nb.updatedAt);
+    const nextTimeText = formatRelativeTime(nb.updatedAt);
+    if (record.timeText !== nextTimeText) {
+      record.timeEl.textContent = nextTimeText;
+      record.timeText = nextTimeText;
     }
   }
 }
@@ -613,10 +825,10 @@ async function handleCardPin(id) {
   renderOverview();
 
   if (hadFocus) {
-    const nextPinBtn = Array.from(notebookListEl.querySelectorAll('.notebook-card'))
-      .find((el) => el.dataset.id === id)
-      ?.querySelector('button[data-action="pin"]');
-    nextPinBtn?.focus();
+    const record = cardCache.get(id);
+    if (record?.article.isConnected) {
+      record.pinBtn.focus();
+    }
   }
 }
 
@@ -694,7 +906,8 @@ async function handleCardCopy(id, button) {
     if (!button.isConnected) return;
     setButtonIcon(button, 'content_copy', 18);
     button.title = 'Afrita';
-    button.setAttribute('aria-label', `Afrita ${displayTitle}`);
+    const latestTitle = cardCache.get(id)?.displayTitle ?? displayTitle;
+    button.setAttribute('aria-label', `Afrita ${latestTitle}`);
   }, COPY_FEEDBACK_MS);
 
   cardCopyTimers.set(button, timer);

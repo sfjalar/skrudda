@@ -29,6 +29,8 @@ export const ICON_PATHS = {
   search_off: 'M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5Zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14ZM12 7.71 11.29 7 9.5 8.79 7.71 7 7 7.71 8.79 9.5 7 11.29l.71.71L9.5 10.21 11.29 12l.71-.71L10.21 9.5 12 7.71Z',
 };
 
+const iconTemplateCache = new Map();
+
 /**
  * Creates an inline SVG element for the named icon.
  * @param {string} name
@@ -36,20 +38,26 @@ export const ICON_PATHS = {
  * @returns {SVGSVGElement}
  */
 export function createIcon(name, size = 20) {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('width', String(size));
-  svg.setAttribute('height', String(size));
-  svg.setAttribute('fill', 'currentColor');
-  svg.setAttribute('aria-hidden', 'true');
-  svg.setAttribute('class', 'icon');
+  const key = `${name}:${size}`;
+  let template = iconTemplateCache.get(key);
+  if (!template || (template.ownerDocument && template.ownerDocument !== document)) {
+    template = document.createElementNS(SVG_NS, 'svg');
+    template.setAttribute('viewBox', '0 0 24 24');
+    template.setAttribute('width', String(size));
+    template.setAttribute('height', String(size));
+    template.setAttribute('fill', 'currentColor');
+    template.setAttribute('aria-hidden', 'true');
+    template.setAttribute('class', 'icon');
 
-  const d = ICON_PATHS[name];
-  if (typeof d === 'string') {
-    const path = document.createElementNS(SVG_NS, 'path');
-    path.setAttribute('d', d);
-    svg.appendChild(path);
+    const d = ICON_PATHS[name];
+    if (typeof d === 'string') {
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('d', d);
+      template.appendChild(path);
+    }
+
+    iconTemplateCache.set(key, template);
   }
 
-  return svg;
+  return template.cloneNode(true);
 }
