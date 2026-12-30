@@ -699,6 +699,21 @@ describe('sanitizer.js — sanitizeHtml', () => {
     assert.equal(entitiesOut.includes('&amp;nbsp;'), false, 'must not double-escape &nbsp;');
     assert.equal(entitiesOut, '<p>Tom &amp; Jerry \u00A0 1 &lt; 2</p>');
   });
+
+  it('handles quoted > and / in attributes, bare < characters, comments inside drop tags, and unclosed drop tags', () => {
+    assert.equal(sanitizeHtml('<p title="a>b" data-x="c/d">Safe</p>'), '<p>Safe</p>');
+    assert.equal(sanitizeHtml('<svg title="a/b">hidden</svg>Visible'), 'Visible');
+    assert.equal(sanitizeHtml('<svg title="a>b">hidden</svg>Visible'), 'Visible');
+    assert.equal(sanitizeHtml('<svg />Visible'), 'Visible');
+    assert.equal(sanitizeHtml('<embed src="x" />Visible'), 'Visible');
+    assert.equal(sanitizeHtml('<script />hidden'), '');
+    assert.equal(sanitizeHtml('<script><!-- </script> -->hidden</script>Visible'), 'Visible');
+    assert.equal(sanitizeHtml('<p>Before</p><script>unclosed'), '<p>Before</p>');
+    assert.equal(sanitizeHtml('<p>1 < 2 &amp; 3 > 2</p>'), '<p>1 &lt; 2 &amp; 3 &gt; 2</p>');
+    assert.equal(sanitizeHtml('<'), '&lt;');
+    assert.equal(sanitizeHtml('< '), '&lt; ');
+    assert.equal(sanitizeHtml('</>'), '&lt;/&gt;');
+  });
 });
 
 describe('sanitizer.js — extractPlainText & isEditorHtmlEmpty', () => {
@@ -716,6 +731,56 @@ describe('sanitizer.js — extractPlainText & isEditorHtmlEmpty', () => {
     assert.equal(extractPlainText('', '<p>Innihald</p>'), 'Án titils\n\nInnihald');
     assert.equal(extractPlainText('   ', ''), 'Án titils');
     assert.equal(extractPlainText('Bara titill', '<p><br></p>'), 'Bara titill');
+  });
+
+  it('extractBodyPlainText handles deeply nested ul/ol lists, unclosed and auto-closed tags, drop tags, bare <, and entity-encoded newlines', () => {
+    // Deeply nested mixed <ul> and <ol> (4 levels)
+    const deepNested =
+      '<ul><li>Level 1<ol><li>Level 2<ul><li>Level 3<ol><li>Level 4</li></ol></li></ul></li></ol></li><li>Sibling 1</li></ul>';
+    assert.equal(
+      extractBodyPlainText(deepNested),
+      '• Level 1\n  • Level 2\n    • Level 3\n      • Level 4\n• Sibling 1',
+    );
+
+    // Unclosed and auto-closed tags
+    assert.equal(
+      extractBodyPlainText('<p>Para 1<p>Para 2<h1>Heading 1<h2>Heading 2<ul><li>One<li>Two<ul><li>Sub'),
+      'Para 1\nPara 2\nHeading 1\nHeading 2\n• One\n• Two\n  • Sub',
+    );
+
+    // Drop tags, nested drop tags, comments inside drop tags, and self-closing drop tags
+    assert.equal(
+      extractBodyPlainText(
+        '<script><script>x</script>y</script><style><!-- </style> -->css</style><svg />After<embed src="x" />!',
+      ),
+      'After!',
+    );
+    assert.equal(
+      extractBodyPlainText('<p>Keep</p><script>unclosed tail'),
+      'Keep',
+    );
+
+    // Bare < characters
+    assert.equal(extractBodyPlainText('<p>1 < 2 &amp; 3 > 2</p>'), '1 < 2 & 3 > 2');
+    assert.equal(extractBodyPlainText('<'), '<');
+    assert.equal(extractBodyPlainText('< '), '<');
+    assert.equal(extractBodyPlainText('</>'), '</>');
+
+    // Entity-encoded newlines before </li> and nested <ul>
+    assert.equal(
+      extractBodyPlainText('<ul><li>Item 1&#10;</li><li>Item 2&#x0a;<ul><li>Sub&#13;</li></ul></li></ul>'),
+      '• Item 1\n• Item 2\n  • Sub',
+    );
+    assert.equal(
+      extractBodyPlainText('<ul><li>Literal&amp;#10;</li><li>Next</li></ul>'),
+      '• Literal&#10;\n• Next',
+    );
+
+    // Quoted > and / inside attributes
+    assert.equal(
+      extractBodyPlainText('<p title="a>b" data-x="c/d">Quoted</p><svg title="a/b">hidden</svg>Ok'),
+      'Quoted\nOk',
+    );
   });
 
   it('toClipboardHtmlFragment inlines highlight styles, preserves semantic tags, and strips scripts', () => {
