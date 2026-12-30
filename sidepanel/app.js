@@ -362,21 +362,25 @@ function renderOverview() {
 }
 
 function refreshOverviewTimestamps() {
-  if (viewOverview.hidden) return;
+  if (viewOverview.hidden || document.visibilityState === 'hidden') return;
+  const now = Date.now();
   const byId = new Map(notebooks.map((nb) => [nb.id, nb]));
   const cards = notebookListEl.querySelectorAll('.notebook-card');
   for (const card of cards) {
     const nb = byId.get(card.dataset.id);
     if (!nb) continue;
     const timeEl = card.querySelector('.notebook-card-time');
-    if (timeEl) {
-      timeEl.textContent = formatRelativeTime(nb.updatedAt);
+    if (!timeEl) continue;
+    const nextText = formatRelativeTime(nb.updatedAt, now);
+    if (timeEl.textContent !== nextText) {
+      timeEl.textContent = nextText;
     }
   }
 }
 
 function startOverviewRefreshTimer() {
   stopOverviewRefreshTimer();
+  if (document.visibilityState === 'hidden' || viewOverview.hidden) return;
   overviewRefreshTimer = setInterval(() => {
     refreshOverviewTimestamps();
   }, OVERVIEW_REFRESH_MS);
@@ -411,15 +415,24 @@ function updateEditorStats(htmlOverride = null) {
 
 function updateEditorTimestamp(updatedAt = currentNotebookUpdatedAt) {
   currentNotebookUpdatedAt = updatedAt;
-  editorUpdatedAtEl.textContent = formatRelativeTime(updatedAt);
+  const nextText = formatRelativeTime(updatedAt);
+  if (editorUpdatedAtEl.textContent !== nextText) {
+    editorUpdatedAtEl.textContent = nextText;
+  }
 }
 
 function startEditorRefreshTimer() {
   stopEditorRefreshTimer();
+  if (document.visibilityState === 'hidden' || viewEditor.hidden) return;
   editorRefreshTimer = setInterval(() => {
-    if (!viewEditor.hidden && currentNotebookUpdatedAt !== null) {
-      updateEditorTimestamp(currentNotebookUpdatedAt);
+    if (
+      viewEditor.hidden ||
+      document.visibilityState === 'hidden' ||
+      currentNotebookUpdatedAt === null
+    ) {
+      return;
     }
+    updateEditorTimestamp(currentNotebookUpdatedAt);
   }, OVERVIEW_REFRESH_MS);
 }
 
@@ -911,14 +924,26 @@ function bindEvents() {
     }
   });
 
-  // Autosave flush on hide / unload
+  // Autosave flush and refresh timer lifecycle on hide / unload
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
+      stopOverviewRefreshTimer();
+      stopEditorRefreshTimer();
       void flushSave();
+    } else if (document.visibilityState === 'visible') {
+      if (!viewOverview.hidden) {
+        refreshOverviewTimestamps();
+        startOverviewRefreshTimer();
+      } else if (!viewEditor.hidden && currentNotebookUpdatedAt !== null) {
+        updateEditorTimestamp(currentNotebookUpdatedAt);
+        startEditorRefreshTimer();
+      }
     }
   });
 
   window.addEventListener('pagehide', () => {
+    stopOverviewRefreshTimer();
+    stopEditorRefreshTimer();
     void flushSave();
   });
 
