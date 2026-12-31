@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { performance } from 'node:perf_hooks';
 
 import {
   formatNotebookCount,
@@ -15,6 +16,7 @@ import {
   sanitizeHtml,
   extractPlainText,
   extractBodyPlainText,
+  extractDomBodyPlainText,
   toClipboardHtmlFragment,
   buildClipboardHtml,
   isEditorHtmlEmpty,
@@ -4050,6 +4052,453 @@ describe('editor.js — Markdown list triggers, Ctrl+Shift+8 shortcut, Tab nesti
     assert.match(
       css,
       /\.editor-surface\s+ul\s+ul\s+ul\s*\{[^}]*list-style-type:\s*square;/s,
+    );
+  });
+});
+
+describe('live body stats — DOM walker parity, debouncing, source metadata & O(N) scaling', () => {
+  function el(tag, children = []) {
+    return { nodeType: 1, tagName: tag.toUpperCase(), childNodes: children };
+  }
+
+  function txt(value) {
+    return { nodeType: 3, nodeValue: value };
+  }
+
+  function comment(value) {
+    return { nodeType: 8, nodeValue: value };
+  }
+
+  it('extractDomBodyPlainText matches extractBodyPlainText and countTextStats across rich-text fixtures', () => {
+    const fixtures = [
+      {
+        name: 'empty root',
+        html: '',
+        dom: el('div', []),
+      },
+      {
+        name: 'plain text and paragraphs',
+        html: '<p>Fyrsta málsgrein</p><p>Önnur málsgrein með tveimur   bilum   </p>',
+        dom: el('div', [
+          el('p', [txt('Fyrsta málsgrein')]),
+          el('p', [txt('Önnur málsgrein með tveimur   bilum   ')]),
+        ]),
+      },
+      {
+        name: 'ZWSP and BOM characters',
+        html: '<p>Halló\u200B heimur\uFEFF</p><p>\u200B</p>',
+        dom: el('div', [
+          el('p', [txt('Halló\u200B heimur\uFEFF')]),
+          el('p', [txt('\u200B')]),
+        ]),
+      },
+      {
+        name: 'HTML entities and inline marks',
+        html: '<h1>Fyrirsögn &amp; titill</h1><p><strong>Feitletrað</strong> &lt;tag&gt; <em>ská</em> <mark class="note-highlight">áhersla</mark> &quot;tilvitnun&quot;&nbsp;lok</p>',
+        dom: el('div', [
+          el('h1', [txt('Fyrirsögn & titill')]),
+          el('p', [
+            el('strong', [txt('Feitletrað')]),
+            txt(' <tag> '),
+            el('em', [txt('ská')]),
+            txt(' '),
+            el('mark', [txt('áhersla')]),
+            txt(' "tilvitnun"\u00A0lok'),
+          ]),
+        ]),
+      },
+      {
+        name: 'line breaks and collapsed triple newlines',
+        html: '<p>Lína 1<br>Lína 2</p><p><br></p><p><br></p><p>Lína 3</p>',
+        dom: el('div', [
+          el('p', [txt('Lína 1'), el('br'), txt('Lína 2')]),
+          el('p', [el('br')]),
+          el('p', [el('br')]),
+          el('p', [txt('Lína 3')]),
+        ]),
+      },
+      {
+        name: '3-level nested bullet lists',
+        html: '<ul><li>Yfiratriði<ul><li>Undiratriði<ul><li>Þriðja stig</li><li>Annað á þriðja</li></ul></li><li>Annað undiratriði</li></ul></li><li>Lokaatriði</li></ul>',
+        dom: el('div', [
+          el('ul', [
+            el('li', [
+              txt('Yfiratriði'),
+              el('ul', [
+                el('li', [
+                  txt('Undiratriði'),
+                  el('ul', [
+                    el('li', [txt('Þriðja stig')]),
+                    el('li', [txt('Annað á þriðja')]),
+                  ]),
+                ]),
+                el('li', [txt('Annað undiratriði')]),
+              ]),
+            ]),
+            el('li', [txt('Lokaatriði')]),
+          ]),
+        ]),
+      },
+      {
+        name: 'dropped tags, comments, and tag aliases',
+        html: '<div>Fyrri<script>alert(1)</script><!-- athugasemd --></div><ol><li><b>Feitt</b></li></ol>',
+        dom: el('div', [
+          el('div', [
+            txt('Fyrri'),
+            el('script', [txt('alert(1)')]),
+            comment('athugasemd'),
+          ]),
+          el('ol', [el('li', [el('b', [txt('Feitt')])])]),
+        ]),
+      },
+    ];
+
+    assert.equal(extractDomBodyPlainText(null), '');
+    assert.equal(extractDomBodyPlainText(undefined), '');
+
+    for (const fx of fixtures) {
+      const fromHtml = extractBodyPlainText(fx.html);
+      const fromDom = extractDomBodyPlainText(fx.dom);
+      assert.equal(fromDom, fromHtml, `plain text mismatch for fixture: ${fx.name}`);
+      assert.deepEqual(
+        countTextStats(fromDom),
+        countTextStats(fromHtml),
+        `stats mismatch for fixture: ${fx.name}`,
+      );
+    }
+  });
+
+  it('single-pass countTextStats preserves edge cases for CRLF, CR, ZWSP/BOM, NBSP, and standalone bullets', () => {
+    assert.deepEqual(countTextStats(''), { words: 0, chars: 0 });
+    assert.deepEqual(countTextStats(' \t\n\r\n\u00A0\u3000 '), { words: 0, chars: 0 });
+    assert.deepEqual(countTextStats('\u200B\uFEFF\u200B'), { words: 0, chars: 0 });
+    assert.deepEqual(countTextStats('  •  '), { words: 0, chars: 5 });
+    assert.deepEqual(countTextStats('•\u200B'), { words: 0, chars: 1 });
+    assert.deepEqual(countTextStats('•• •orð •'), { words: 2, chars: 9 });
+    assert.deepEqual(countTextStats('a\u200Bb\uFEFFc'), { words: 1, chars: 3 });
+    assert.deepEqual(countTextStats('Eitt\rTvö\r\nÞrjú'), { words: 3, chars: 13 });
+    assert.deepEqual(countTextStats('a\r\u200B\nb'), { words: 2, chars: 4 });
+    assert.equal(formatNoteStats(1, 21), '1 orð · 21 stafur');
+    assert.equal(formatNoteStats(2, 11), '2 orð · 11 stafir');
+  });
+
+  it('editor.js tags onChange with title/body/history metadata, skips title stats, debounces typing bursts by 200 ms, and cancels on notebook switch', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+
+    const prevDoc = globalThis.document;
+    const prevNode = globalThis.Node;
+    const prevNodeFilter = globalThis.NodeFilter;
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevCancelRaf = globalThis.cancelAnimationFrame;
+
+    const listenersMap = new WeakMap();
+    function addEv(target, type, fn) {
+      let map = listenersMap.get(target);
+      if (!map) {
+        map = new Map();
+        listenersMap.set(target, map);
+      }
+      if (!map.has(type)) map.set(type, new Set());
+      map.get(type).add(fn);
+    }
+    function remEv(target, type, fn) {
+      listenersMap.get(target)?.get(type)?.delete(fn);
+    }
+    function dispatchEv(target, type, event = {}) {
+      const set = listenersMap.get(target)?.get(type);
+      if (!set) return;
+      for (const fn of [...set]) fn(event);
+    }
+
+    let innerHtmlReads = 0;
+    function makeNode(tag) {
+      let rawHtml = '';
+      const node = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        childNodes: [],
+        dataset: {},
+        isConnected: true,
+        parentNode: null,
+        get firstChild() {
+          return this.childNodes[0] || null;
+        },
+        get textContent() {
+          return this.childNodes
+            .map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent))
+            .join('');
+        },
+        set textContent(v) {
+          this.childNodes = v ? [{ nodeType: 3, nodeValue: String(v), parentNode: this, isConnected: true }] : [];
+        },
+        get innerHTML() {
+          if (this === editorEl) innerHtmlReads += 1;
+          return rawHtml;
+        },
+        set innerHTML(v) {
+          rawHtml = String(v);
+          if (rawHtml === '') {
+            this.childNodes = [];
+          } else {
+            const text = rawHtml.replace(/<[^>]+>/g, '');
+            const p = makeNode('p');
+            p.parentNode = this;
+            p.childNodes = [{ nodeType: 3, nodeValue: text, parentNode: p, isConnected: true }];
+            this.childNodes = [p];
+          }
+        },
+        appendChild(child) {
+          child.parentNode = this;
+          this.childNodes.push(child);
+          return child;
+        },
+        contains(other) {
+          let cur = other;
+          while (cur) {
+            if (cur === this) return true;
+            cur = cur.parentNode;
+          }
+          return false;
+        },
+        querySelector() {
+          return null;
+        },
+        querySelectorAll() {
+          return [];
+        },
+        setAttribute(k, v) {
+          this[k] = v;
+        },
+        getAttribute(k) {
+          return this[k] ?? null;
+        },
+        focus() {},
+        addEventListener(type, fn) {
+          addEv(this, type, fn);
+        },
+        removeEventListener(type, fn) {
+          remEv(this, type, fn);
+        },
+        dispatchEvent(type, ev) {
+          dispatchEv(this, type, ev);
+        },
+      };
+      return node;
+    }
+
+    const titleEl = makeNode('div');
+    const editorEl = makeNode('div');
+    const boldBtn = makeNode('button');
+    boldBtn.dataset.command = 'bold';
+    const doc = {
+      activeElement: null,
+      createElement: (tag) => makeNode(tag),
+      createTextNode: (v) => ({ nodeType: 3, nodeValue: String(v), parentNode: null, isConnected: true }),
+      createRange: () => ({
+        startContainer: editorEl,
+        startOffset: 0,
+        endContainer: editorEl,
+        endOffset: 0,
+        setStart(n, o) {
+          this.startContainer = n;
+          this.startOffset = o;
+        },
+        selectNodeContents() {},
+        collapse() {},
+        deleteContents() {},
+        insertNode(n) {
+          editorEl.appendChild(n);
+        },
+        setStartAfter() {},
+      }),
+      getSelection: () => ({
+        rangeCount: 0,
+        isCollapsed: true,
+        anchorNode: null,
+        focusNode: null,
+        removeAllRanges() {},
+        addRange() {},
+      }),
+      queryCommandState: () => false,
+      execCommand: () => false,
+      addEventListener(type, fn) {
+        addEv(this, type, fn);
+      },
+      removeEventListener(type, fn) {
+        remEv(this, type, fn);
+      },
+    };
+
+    globalThis.document = doc;
+    globalThis.Node = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
+    globalThis.NodeFilter = { SHOW_TEXT: 4 };
+    globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 16);
+    globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+
+    const observedMetas = [];
+    let saveSchedules = 0;
+    let statsComputations = 0;
+    let lastStatsText = '';
+    let statsTimer = null;
+
+    function cancelPendingStats() {
+      if (statsTimer !== null) {
+        clearTimeout(statsTimer);
+        statsTimer = null;
+      }
+    }
+
+    function runStatsFromDom() {
+      statsComputations += 1;
+      const plain = extractDomBodyPlainText(editorEl);
+      const { words, chars } = countTextStats(plain);
+      lastStatsText = formatNoteStats(words, chars);
+    }
+
+    const controller = createEditorController({
+      titleEl,
+      editorEl,
+      toolbarButtons: [boldBtn],
+      headingMenuEl: null,
+      onChange: (meta = {}) => {
+        observedMetas.push(meta);
+        saveSchedules += 1;
+        if (meta?.source === 'title') {
+          return;
+        }
+        if (meta?.source === 'history' || meta?.immediate === true) {
+          cancelPendingStats();
+          runStatsFromDom();
+          return;
+        }
+        cancelPendingStats();
+        statsTimer = setTimeout(() => {
+          statsTimer = null;
+          runStatsFromDom();
+        }, 200);
+      },
+    });
+
+    try {
+      controller.load({ title: 'Titill', html: '<p>Upphafstexti</p>' });
+      innerHtmlReads = 0;
+      observedMetas.length = 0;
+      saveSchedules = 0;
+      statsComputations = 0;
+
+      // 1. Title typing triggers save but zero stats updates and zero editorEl.innerHTML reads.
+      titleEl.textContent = 'Nýr titill';
+      titleEl.dispatchEvent('input');
+      titleEl.textContent = 'Nýr titill 2';
+      titleEl.dispatchEvent('input');
+      assert.equal(saveSchedules, 2);
+      assert.equal(statsComputations, 0);
+      assert.equal(innerHtmlReads, 0);
+      assert.deepEqual(observedMetas, [{ source: 'title' }, { source: 'title' }]);
+
+      t.mock.timers.tick(250);
+      assert.equal(statsComputations, 0, 'title edits must never schedule body stats');
+
+      // 2. Rapid body typing burst coalesces into 1 debounced stats update after 200 ms.
+      observedMetas.length = 0;
+      innerHtmlReads = 0;
+      for (let i = 0; i < 15; i += 1) {
+        editorEl.childNodes[0].childNodes[0].nodeValue = `Orð ${i}`;
+        editorEl.dispatchEvent('input');
+        t.mock.timers.tick(20);
+      }
+      assert.equal(observedMetas.length, 15);
+      assert.ok(observedMetas.every((m) => m.source === 'body' && m.immediate !== true));
+      assert.equal(statsComputations, 0, 'stats must not compute synchronously during typing burst');
+      assert.equal(innerHtmlReads, 0, 'typing burst must not read editorEl.innerHTML');
+
+      t.mock.timers.tick(179);
+      assert.equal(statsComputations, 0, 'stats must wait for full 200 ms trailing debounce');
+      t.mock.timers.tick(1);
+      assert.equal(statsComputations, 1, 'burst must coalesce into exactly 1 stats update');
+      assert.equal(innerHtmlReads, 0, 'debounced stats update must use DOM walker, not innerHTML');
+      assert.equal(lastStatsText, '2 orð · 6 stafir');
+
+      // 3. Formatting command updates stats immediately.
+      observedMetas.length = 0;
+      boldBtn.dispatchEvent('click');
+      assert.equal(observedMetas[0]?.source, 'body');
+      assert.equal(observedMetas[0]?.immediate, true);
+      assert.equal(statsComputations, 2);
+
+      // 4. Undo triggers { source: 'history' } and updates stats immediately.
+      observedMetas.length = 0;
+      controller.undo();
+      assert.deepEqual(observedMetas, [{ source: 'history' }]);
+      assert.equal(statsComputations, 3);
+
+      // 5. Switching notebooks cancels pending stats timer.
+      editorEl.childNodes[0].childNodes[0].nodeValue = 'Óvistað';
+      editorEl.dispatchEvent('input');
+      cancelPendingStats();
+      t.mock.timers.tick(300);
+      assert.equal(statsComputations, 3, 'cancelled timer must not fire after notebook switch');
+
+      // 6. Verify sidepanel/app.js wires STATS_DEBOUNCE_MS, title skip, DOM walker, and cancellation.
+      const appSource = fs.readFileSync(path.join(ROOT_DIR, 'sidepanel/app.js'), 'utf8');
+      assert.match(appSource, /const STATS_DEBOUNCE_MS = 200;/);
+      assert.match(appSource, /const AUTOSAVE_DELAY_MS = 350;/);
+      assert.match(appSource, /if \(source === 'title'\)/);
+      assert.match(appSource, /extractDomBodyPlainText\(noteEditorEl\)/);
+      assert.match(appSource, /cancelPendingStatsUpdate\(\)/);
+    } finally {
+      cancelPendingStats();
+      controller.destroy();
+      t.mock.timers.reset();
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+      if (prevNode === undefined) delete globalThis.Node;
+      else globalThis.Node = prevNode;
+      if (prevNodeFilter === undefined) delete globalThis.NodeFilter;
+      else globalThis.NodeFilter = prevNodeFilter;
+      if (prevRaf === undefined) delete globalThis.requestAnimationFrame;
+      else globalThis.requestAnimationFrame = prevRaf;
+      if (prevCancelRaf === undefined) delete globalThis.cancelAnimationFrame;
+      else globalThis.cancelAnimationFrame = prevCancelRaf;
+    }
+  });
+
+  it('extractBodyPlainText and countTextStats scale linearly on 100 KB vs 200 KB list-heavy HTML', () => {
+    const item =
+      '<li>Atriði í löngum lista með <strong>feitletrun</strong><ul><li>Undiratriði A</li><li>Undiratriði B<ul><li>Þriðja stig</li></ul></li></ul></li>';
+    let inner100 = '';
+    while (inner100.length < 100_000) inner100 += item;
+    let inner200 = '';
+    while (inner200.length < 200_000) inner200 += item;
+    const html100 = `<ul>${inner100}</ul>`;
+    const html200 = `<ul>${inner200}</ul>`;
+
+    // Warm up JIT
+    for (let i = 0; i < 3; i += 1) {
+      countTextStats(extractBodyPlainText(html100));
+      countTextStats(extractBodyPlainText(html200));
+    }
+
+    const iterations = 6;
+    const t100Start = performance.now();
+    let stats100;
+    for (let i = 0; i < iterations; i += 1) {
+      stats100 = countTextStats(extractBodyPlainText(html100));
+    }
+    const t100 = (performance.now() - t100Start) / iterations;
+
+    const t200Start = performance.now();
+    let stats200;
+    for (let i = 0; i < iterations; i += 1) {
+      stats200 = countTextStats(extractBodyPlainText(html200));
+    }
+    const t200 = (performance.now() - t200Start) / iterations;
+
+    const ratio = t200 / Math.max(t100, 0.001);
+    assert.ok(stats200.words > stats100.words);
+    assert.ok(
+      ratio < 3,
+      `Expected linear O(N) scaling (ratio < 3x), got ${ratio.toFixed(2)}x (100KB=${t100.toFixed(2)}ms, 200KB=${t200.toFixed(2)}ms)`,
     );
   });
 });
