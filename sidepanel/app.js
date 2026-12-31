@@ -89,6 +89,7 @@ let currentNotebookPinned = false;
 let currentNotebookUpdatedAt = null;
 let saveTimer = null;
 let statsTimer = null;
+let statsPendingWhileHidden = false;
 let isDirty = false;
 let statusResetTimer = null;
 let isCopyToastActive = false;
@@ -592,7 +593,7 @@ function renderOverview() {
 }
 
 function refreshOverviewTimestamps() {
-  if (viewOverview.hidden) return;
+  if (viewOverview.hidden || document.visibilityState === 'hidden') return;
   const now = Date.now();
   const byId = new Map(notebooks.map((nb) => [nb.id, nb]));
   for (const [id, record] of cardCache) {
@@ -609,6 +610,7 @@ function refreshOverviewTimestamps() {
 
 function startOverviewRefreshTimer() {
   stopOverviewRefreshTimer();
+  if (document.visibilityState === 'hidden' || viewOverview.hidden) return;
   overviewRefreshTimer = setInterval(() => {
     refreshOverviewTimestamps();
   }, OVERVIEW_REFRESH_MS);
@@ -639,6 +641,7 @@ function cancelPendingStatsUpdate() {
     clearTimeout(statsTimer);
     statsTimer = null;
   }
+  statsPendingWhileHidden = false;
 }
 
 function scheduleEditorStatsUpdate() {
@@ -660,16 +663,48 @@ function updateEditorStats(htmlOverride = null) {
 
 function updateEditorTimestamp(updatedAt = currentNotebookUpdatedAt) {
   currentNotebookUpdatedAt = updatedAt;
-  editorUpdatedAtEl.textContent = formatRelativeTime(updatedAt);
+  const nextText = formatRelativeTime(updatedAt);
+  if (editorUpdatedAtEl.textContent !== nextText) {
+    editorUpdatedAtEl.textContent = nextText;
+  }
 }
 
 function startEditorRefreshTimer() {
   stopEditorRefreshTimer();
+  if (
+    document.visibilityState === 'hidden' ||
+    viewEditor.hidden ||
+    currentNotebookUpdatedAt === null
+  ) {
+    return;
+  }
   editorRefreshTimer = setInterval(() => {
-    if (!viewEditor.hidden && currentNotebookUpdatedAt !== null) {
-      updateEditorTimestamp(currentNotebookUpdatedAt);
+    if (
+      viewEditor.hidden ||
+      document.visibilityState === 'hidden' ||
+      currentNotebookUpdatedAt === null
+    ) {
+      return;
     }
+    updateEditorTimestamp(currentNotebookUpdatedAt);
   }, OVERVIEW_REFRESH_MS);
+}
+
+function resumeVisibleRefresh() {
+  if (document.visibilityState !== 'visible') return;
+  if (!viewOverview.hidden) {
+    refreshOverviewTimestamps();
+    startOverviewRefreshTimer();
+  } else if (!viewEditor.hidden) {
+    if (statsPendingWhileHidden && currentNotebookId) {
+      statsPendingWhileHidden = false;
+      updateEditorStats();
+    }
+    if (currentNotebookUpdatedAt !== null) {
+      updateEditorTimestamp(currentNotebookUpdatedAt);
+      startEditorRefreshTimer();
+    }
+  }
 }
 
 function stopEditorRefreshTimer() {
@@ -1164,15 +1199,33 @@ function bindEvents() {
     }
   });
 
-  // Autosave flush on hide / unload
+  // Autosave flush and refresh timer lifecycle on hide / unload
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
+      stopOverviewRefreshTimer();
+      stopEditorRefreshTimer();
+      if (statsTimer !== null) {
+        clearTimeout(statsTimer);
+        statsTimer = null;
+        statsPendingWhileHidden = true;
+      }
       void flushSave();
+    } else if (document.visibilityState === 'visible') {
+      resumeVisibleRefresh();
     }
   });
 
   window.addEventListener('pagehide', () => {
+    stopOverviewRefreshTimer();
+    stopEditorRefreshTimer();
+    cancelPendingStatsUpdate();
     void flushSave();
+  });
+
+  window.addEventListener('pageshow', (e) => {
+    if (e?.persisted) {
+      resumeVisibleRefresh();
+    }
   });
 
   // Cross-window storage sync
