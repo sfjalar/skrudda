@@ -89,6 +89,7 @@ let currentNotebookPinned = false;
 let currentNotebookUpdatedAt = null;
 let saveTimer = null;
 let statsTimer = null;
+let statsPendingWhileHidden = false;
 let isDirty = false;
 let statusResetTimer = null;
 let isCopyToastActive = false;
@@ -236,7 +237,7 @@ function clearSearch({ focusInput = false } = {}) {
   }
 }
 
-function createNotebookCard(notebook, { headingTag = 'h2' } = {}) {
+function createNotebookCard(notebook, { headingTag = 'h2', now = Date.now() } = {}) {
   const displayTitle = notebook.title || DEFAULT_TITLE;
   const isPinned = notebook.pinned === true;
   const previewText = getNotebookPreview(notebook.html);
@@ -257,7 +258,7 @@ function createNotebookCard(notebook, { headingTag = 'h2' } = {}) {
 
   const timeEl = document.createElement('p');
   timeEl.className = 'notebook-card-time';
-  timeEl.textContent = formatRelativeTime(notebook.updatedAt);
+  timeEl.textContent = formatRelativeTime(notebook.updatedAt, now);
 
   if (previewText) {
     const previewEl = document.createElement('p');
@@ -309,7 +310,7 @@ function createNotebookCard(notebook, { headingTag = 'h2' } = {}) {
   return article;
 }
 
-function createGroupSection(headingId, label, items) {
+function createGroupSection(headingId, label, items, now = Date.now()) {
   const group = document.createElement('div');
   group.className = 'notebook-group';
 
@@ -324,7 +325,7 @@ function createGroupSection(headingId, label, items) {
   list.setAttribute('aria-labelledby', headingId);
 
   for (const notebook of items) {
-    list.appendChild(createNotebookCard(notebook, { headingTag: 'h3' }));
+    list.appendChild(createNotebookCard(notebook, { headingTag: 'h3', now }));
   }
 
   group.append(heading, list);
@@ -351,6 +352,7 @@ function renderOverview() {
     searchEmptyBodyEl.textContent = `Engin minnisbók passar við „${searchQuery.trim()}“.`;
   }
 
+  const now = Date.now();
   const pinnedNotebooks = visibleNotebooks.filter((nb) => nb.pinned === true);
   const unpinnedNotebooks = visibleNotebooks.filter((nb) => nb.pinned !== true);
 
@@ -359,14 +361,14 @@ function renderOverview() {
     notebookListEl.classList.remove('is-grouped');
     notebookListEl.setAttribute('role', 'list');
     for (const notebook of visibleNotebooks) {
-      fragment.appendChild(createNotebookCard(notebook, { headingTag: 'h2' }));
+      fragment.appendChild(createNotebookCard(notebook, { headingTag: 'h2', now }));
     }
   } else {
     notebookListEl.classList.add('is-grouped');
     notebookListEl.removeAttribute('role');
-    fragment.appendChild(createGroupSection('group-heading-pinned', 'Fest', pinnedNotebooks));
+    fragment.appendChild(createGroupSection('group-heading-pinned', 'Fest', pinnedNotebooks, now));
     if (unpinnedNotebooks.length > 0) {
-      fragment.appendChild(createGroupSection('group-heading-other', 'Aðrar', unpinnedNotebooks));
+      fragment.appendChild(createGroupSection('group-heading-other', 'Aðrar', unpinnedNotebooks, now));
     }
   }
 
@@ -423,6 +425,7 @@ function cancelPendingStatsUpdate() {
     clearTimeout(statsTimer);
     statsTimer = null;
   }
+  statsPendingWhileHidden = false;
 }
 
 function scheduleEditorStatsUpdate() {
@@ -452,7 +455,13 @@ function updateEditorTimestamp(updatedAt = currentNotebookUpdatedAt) {
 
 function startEditorRefreshTimer() {
   stopEditorRefreshTimer();
-  if (document.visibilityState === 'hidden' || viewEditor.hidden) return;
+  if (
+    document.visibilityState === 'hidden' ||
+    viewEditor.hidden ||
+    currentNotebookUpdatedAt === null
+  ) {
+    return;
+  }
   editorRefreshTimer = setInterval(() => {
     if (
       viewEditor.hidden ||
@@ -463,6 +472,23 @@ function startEditorRefreshTimer() {
     }
     updateEditorTimestamp(currentNotebookUpdatedAt);
   }, OVERVIEW_REFRESH_MS);
+}
+
+function resumeVisibleRefresh() {
+  if (document.visibilityState !== 'visible') return;
+  if (!viewOverview.hidden) {
+    refreshOverviewTimestamps();
+    startOverviewRefreshTimer();
+  } else if (!viewEditor.hidden) {
+    if (statsPendingWhileHidden && currentNotebookId) {
+      statsPendingWhileHidden = false;
+      updateEditorStats();
+    }
+    if (currentNotebookUpdatedAt !== null) {
+      updateEditorTimestamp(currentNotebookUpdatedAt);
+      startEditorRefreshTimer();
+    }
+  }
 }
 
 function stopEditorRefreshTimer() {
@@ -961,22 +987,28 @@ function bindEvents() {
     if (document.visibilityState === 'hidden') {
       stopOverviewRefreshTimer();
       stopEditorRefreshTimer();
+      if (statsTimer !== null) {
+        clearTimeout(statsTimer);
+        statsTimer = null;
+        statsPendingWhileHidden = true;
+      }
       void flushSave();
     } else if (document.visibilityState === 'visible') {
-      if (!viewOverview.hidden) {
-        refreshOverviewTimestamps();
-        startOverviewRefreshTimer();
-      } else if (!viewEditor.hidden && currentNotebookUpdatedAt !== null) {
-        updateEditorTimestamp(currentNotebookUpdatedAt);
-        startEditorRefreshTimer();
-      }
+      resumeVisibleRefresh();
     }
   });
 
   window.addEventListener('pagehide', () => {
     stopOverviewRefreshTimer();
     stopEditorRefreshTimer();
+    cancelPendingStatsUpdate();
     void flushSave();
+  });
+
+  window.addEventListener('pageshow', (e) => {
+    if (e?.persisted) {
+      resumeVisibleRefresh();
+    }
   });
 
   // Cross-window storage sync

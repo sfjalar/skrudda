@@ -4074,6 +4074,8 @@ describe('app.js — refresh timer visibility lifecycle & DOM write optimization
     const prevWindow = globalThis.window;
     const prevSetInterval = globalThis.setInterval;
     const prevClearInterval = globalThis.clearInterval;
+    const prevSetTimeout = globalThis.setTimeout;
+    const prevClearTimeout = globalThis.clearTimeout;
     const prevDateNow = Date.now;
     const realSetTimeout = globalThis.setTimeout;
 
@@ -4085,7 +4087,9 @@ describe('app.js — refresh timer visibility lifecycle & DOM write optimization
     };
 
     const activeIntervals = new Map();
+    const activeTimeouts = new Map();
     let nextIntervalId = 1;
+    let nextTimeoutId = 1;
     let setIntervalCalls = 0;
     let clearIntervalCalls = 0;
 
@@ -4098,6 +4102,14 @@ describe('app.js — refresh timer visibility lifecycle & DOM write optimization
     globalThis.clearInterval = (id) => {
       clearIntervalCalls += 1;
       activeIntervals.delete(id);
+    };
+    globalThis.setTimeout = (cb, ms = 0) => {
+      const id = nextTimeoutId++;
+      activeTimeouts.set(id, { id, cb, ms });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      activeTimeouts.delete(id);
     };
 
     const backingStore = new Map();
@@ -4240,20 +4252,97 @@ describe('app.js — refresh timer visibility lifecycle & DOM write optimization
         this.attributes.delete(name);
       }
 
-      appendChild(child) {
-        if (!child) return child;
-        if (child.nodeType === 11) {
-          const items = [...child.childNodes];
-          child.childNodes = [];
+      get firstChild() {
+        return this.childNodes[0] ?? null;
+      }
+
+      get nextSibling() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.childNodes.indexOf(this);
+        return idx >= 0 ? this.parentNode.childNodes[idx + 1] ?? null : null;
+      }
+
+      insertBefore(node, refNode) {
+        if (!node) return node;
+        if (node.nodeType === 11) {
+          const items = [...node.childNodes];
+          node.childNodes = [];
           for (const item of items) {
-            this.appendChild(item);
+            this.insertBefore(item, refNode);
           }
-          return child;
+          return node;
         }
-        child.parentNode = this;
-        child.parentElement = this;
-        this.childNodes.push(child);
-        return child;
+        if (node.parentNode) {
+          node.remove();
+        }
+        node.parentNode = this;
+        node.parentElement = this;
+        if (refNode) {
+          const idx = this.childNodes.indexOf(refNode);
+          if (idx >= 0) {
+            this.childNodes.splice(idx, 0, node);
+            return node;
+          }
+        }
+        this.childNodes.push(node);
+        return node;
+      }
+
+      remove() {
+        const parent = this.parentNode;
+        if (!parent) return;
+        const idx = parent.childNodes.indexOf(this);
+        if (idx >= 0) {
+          parent.childNodes.splice(idx, 1);
+        }
+        this.parentNode = null;
+        this.parentElement = null;
+      }
+
+      replaceWith(newNode) {
+        const parent = this.parentNode;
+        if (!parent) return;
+        if (newNode?.parentNode) {
+          newNode.remove();
+        }
+        const idx = parent.childNodes.indexOf(this);
+        if (idx >= 0) {
+          parent.childNodes.splice(idx, 1, newNode);
+          if (newNode) {
+            newNode.parentNode = parent;
+            newNode.parentElement = parent;
+          }
+          this.parentNode = null;
+          this.parentElement = null;
+        }
+      }
+
+      cloneNode(deep = false) {
+        const copy = new MockAppElement(this.tagName, this.id);
+        copy.className = this.className;
+        copy.hidden = this.hidden;
+        copy.value = this.value;
+        copy.title = this.title;
+        copy.open = this.open;
+        copy.scrollTop = this.scrollTop;
+        copy.dataset = { ...this.dataset };
+        for (const [k, v] of this.attributes) {
+          copy.attributes.set(k, v);
+        }
+        copy.style = { ...this.style };
+        copy._textContent = this._textContent;
+        copy._innerHTML = this._innerHTML;
+        if (deep) {
+          for (const child of this.childNodes) {
+            const childCopy = typeof child.cloneNode === 'function' ? child.cloneNode(true) : { ...child };
+            copy.appendChild(childCopy);
+          }
+        }
+        return copy;
+      }
+
+      appendChild(child) {
+        return this.insertBefore(child, null);
       }
 
       append(...nodes) {
@@ -4414,6 +4503,18 @@ describe('app.js — refresh timer visibility lifecycle & DOM write optimization
         win: mockWin,
         getEl: getOrCreateById,
         activeIntervals,
+        activeTimeouts,
+        runTimeoutsByDelay: (delay) => {
+          let executed = 0;
+          for (const [id, entry] of Array.from(activeTimeouts.entries())) {
+            if (entry.ms === delay) {
+              activeTimeouts.delete(id);
+              entry.cb();
+              executed += 1;
+            }
+          }
+          return executed;
+        },
         getStats: () => ({
           dateNowCalls,
           setIntervalCalls,
@@ -4447,6 +4548,8 @@ describe('app.js — refresh timer visibility lifecycle & DOM write optimization
       else globalThis.window = prevWindow;
       globalThis.setInterval = prevSetInterval;
       globalThis.clearInterval = prevClearInterval;
+      globalThis.setTimeout = prevSetTimeout;
+      globalThis.clearTimeout = prevClearTimeout;
       Date.now = prevDateNow;
       setStorageAdapter(null);
     }
@@ -4647,6 +4750,131 @@ describe('app.js — refresh timer visibility lifecycle & DOM write optimization
         setVisibility('hidden');
         setVisibility('visible');
         assert.equal(activeIntervals.size, 1, 'rapid transitions must leave at most one active interval');
+      },
+    );
+  });
+
+  it('refreshes timestamps and restarts active timer on persisted pageshow after pagehide', async () => {
+    const baseNow = new Date(2026, 11, 26, 15, 30, 0).getTime();
+    await withAppHarness(
+      {
+        initialVisibility: 'visible',
+        baseNow,
+        notebooks: [
+          { id: 'nb-1', title: 'Bók', updatedAt: baseNow - 30_000, html: '<p>Efni</p>' },
+        ],
+      },
+      async ({ win, getEl, activeIntervals, advanceNow }) => {
+        assert.equal(activeIntervals.size, 1);
+        const timeEl = getEl('notebook-list').querySelector('.notebook-card-time');
+        assert.equal(timeEl.textContent, 'Rétt í þessu');
+
+        win.dispatchEvent('pagehide');
+        assert.equal(activeIntervals.size, 0, 'pagehide must stop timer');
+
+        advanceNow(240_000);
+        win.dispatchEvent('pageshow', { persisted: false });
+        assert.equal(activeIntervals.size, 0, 'non-persisted pageshow must not restart timer');
+
+        win.dispatchEvent('pageshow', { persisted: true });
+        assert.equal(activeIntervals.size, 1, 'persisted pageshow must restart active overview timer');
+        assert.equal(timeEl.textContent, 'Breytt fyrir 4 mín.');
+      },
+    );
+  });
+
+  it('shares a single Date.now() call across all cards during renderOverview()', async () => {
+    const baseNow = new Date(2026, 11, 26, 15, 30, 0).getTime();
+    await withAppHarness(
+      {
+        initialVisibility: 'visible',
+        baseNow,
+        notebooks: [
+          { id: 'nb-1', title: 'Delta', updatedAt: baseNow - 10_000, html: '<p>A</p>' },
+          { id: 'nb-2', title: 'Beta', updatedAt: baseNow - 20_000, html: '<p>B</p>' },
+          { id: 'nb-3', title: 'Alfa', updatedAt: baseNow - 30_000, html: '<p>C</p>' },
+          { id: 'nb-4', title: 'Gamma', updatedAt: baseNow - 40_000, html: '<p>D</p>' },
+        ],
+      },
+      async ({ getEl, getStats, resetDateNowCalls, flushAsync }) => {
+        const sortSelectEl = getEl('sort-select');
+        resetDateNowCalls();
+        sortSelectEl.value = 'title';
+        await sortSelectEl.dispatchEvent('change');
+        await flushAsync();
+
+        assert.equal(
+          getStats().dateNowCalls,
+          1,
+          'renderOverview must call Date.now() once across all cards',
+        );
+      },
+    );
+  });
+
+  it('pauses pending editor stats debounce on hidden, refreshes immediately on visible, and cancels on pagehide', async () => {
+    const baseNow = new Date(2026, 11, 26, 15, 30, 0).getTime();
+    await withAppHarness(
+      {
+        initialVisibility: 'visible',
+        baseNow,
+        notebooks: [
+          { id: 'nb-stats', title: 'Tölfræði', updatedAt: baseNow - 30_000, html: '<p>Eitt</p>' },
+        ],
+      },
+      async ({
+        doc,
+        win,
+        getEl,
+        activeTimeouts,
+        runTimeoutsByDelay,
+        setVisibility,
+        flushAsync,
+      }) => {
+        const listEl = getEl('notebook-list');
+        const noteEditorEl = getEl('note-editor');
+        const editorStatsEl = getEl('editor-stats');
+
+        const mainBtn = listEl.querySelector('.notebook-card-main');
+        await listEl.dispatchEvent('click', { target: mainBtn });
+        await flushAsync();
+
+        // Seed DOM text nodes for direct DOM walker
+        const p = doc.createElement('p');
+        p.appendChild(doc.createTextNode('Tvö orð'));
+        noteEditorEl.replaceChildren(p);
+        editorStatsEl.textContentWrites = 0;
+
+        // Trigger body input -> schedules 200ms stats debounce
+        await noteEditorEl.dispatchEvent('input');
+        assert.equal(editorStatsEl.textContentWrites, 0, 'stats update must be debounced');
+        assert.ok(
+          Array.from(activeTimeouts.values()).some((t) => t.ms === 200),
+          '200ms stats debounce timer should be scheduled',
+        );
+
+        // Hide while stats debounce is pending -> timer cleared, 0 writes while hidden
+        setVisibility('hidden');
+        assert.equal(runTimeoutsByDelay(200), 0, 'pending stats timer must not fire while hidden');
+        assert.equal(editorStatsEl.textContentWrites, 0, 'hidden editor must not write stats DOM');
+
+        // Return to visible -> immediate stats refresh
+        setVisibility('visible');
+        assert.equal(editorStatsEl.textContentWrites, 1, 'visible transition must flush pending stats');
+        assert.equal(editorStatsEl.textContent, '2 orð · 7 stafir');
+
+        // Trigger another pending stats debounce, then pagehide -> cancelled without running
+        const p2 = doc.createElement('p');
+        p2.appendChild(doc.createTextNode('Þrjú ný orð'));
+        noteEditorEl.replaceChildren(p2);
+        editorStatsEl.textContentWrites = 0;
+        await noteEditorEl.dispatchEvent('input');
+        assert.ok(Array.from(activeTimeouts.values()).some((t) => t.ms === 200));
+
+        win.dispatchEvent('pagehide');
+        assert.equal(runTimeoutsByDelay(200), 0, 'pagehide must cancel pending stats timer');
+        win.dispatchEvent('pageshow', { persisted: true });
+        assert.equal(editorStatsEl.textContentWrites, 0, 'pagehide-cancelled stats must not run on pageshow');
       },
     );
   });
