@@ -29,14 +29,10 @@ export const ICON_PATHS = {
   search_off: 'M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5Zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14ZM12 7.71 11.29 7 9.5 8.79 7.71 7 7 7.71 8.79 9.5 7 11.29l.71.71L9.5 10.21 11.29 12l.71-.71L10.21 9.5 12 7.71Z',
 };
 
-/**
- * Creates an inline SVG element for the named icon.
- * @param {string} name
- * @param {number} [size=20]
- * @returns {SVGSVGElement}
- */
-export function createIcon(name, size = 20) {
-  const svg = document.createElementNS(SVG_NS, 'svg');
+const iconTemplateCaches = new WeakMap();
+
+function buildIconElement(doc, name, size) {
+  const svg = doc.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('width', String(size));
   svg.setAttribute('height', String(size));
@@ -46,10 +42,40 @@ export function createIcon(name, size = 20) {
 
   const d = ICON_PATHS[name];
   if (typeof d === 'string') {
-    const path = document.createElementNS(SVG_NS, 'path');
+    const path = doc.createElementNS(SVG_NS, 'path');
     path.setAttribute('d', d);
     svg.appendChild(path);
   }
 
   return svg;
+}
+
+/**
+ * Creates an inline SVG element for the named icon.
+ * @param {string} name
+ * @param {number} [size=20]
+ * @returns {SVGSVGElement}
+ */
+export function createIcon(name, size = 20) {
+  const doc = document;
+  if (!doc || (typeof doc !== 'object' && typeof doc !== 'function')) {
+    return buildIconElement(doc, name, size);
+  }
+
+  let cache = iconTemplateCaches.get(doc);
+  if (!cache) {
+    cache = new Map();
+    iconTemplateCaches.set(doc, cache);
+  }
+
+  const key = `${name}:${size}`;
+  let template = cache.get(key);
+  if (!template) {
+    template = buildIconElement(doc, name, size);
+    cache.set(key, template);
+  }
+
+  return typeof template.cloneNode === 'function'
+    ? template.cloneNode(true)
+    : buildIconElement(doc, name, size);
 }
