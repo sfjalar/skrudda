@@ -7,6 +7,7 @@ import {
 import {
   buildClipboardHtml,
   extractBodyPlainText,
+  extractDomBodyPlainText,
   extractPlainText,
 } from './sanitizer.js';
 import {
@@ -35,6 +36,7 @@ import { createIcon } from './icons.js';
 import { createEditorController } from './editor.js';
 
 const AUTOSAVE_DELAY_MS = 350;
+const STATS_DEBOUNCE_MS = 200;
 const COPY_FEEDBACK_MS = 1500;
 const OVERVIEW_REFRESH_MS = 60_000;
 const DEFAULT_TITLE = 'Án titils';
@@ -86,6 +88,7 @@ let currentNotebookId = null;
 let currentNotebookPinned = false;
 let currentNotebookUpdatedAt = null;
 let saveTimer = null;
+let statsTimer = null;
 let isDirty = false;
 let statusResetTimer = null;
 let isCopyToastActive = false;
@@ -104,9 +107,18 @@ const editorController = createEditorController({
   editorEl: noteEditorEl,
   toolbarButtons,
   headingMenuEl,
-  onChange: () => {
+  onChange: (meta = {}) => {
     scheduleSave();
-    updateEditorStats();
+    const source = meta?.source;
+    if (source === 'title') {
+      return;
+    }
+    if (source === 'history' || meta?.immediate === true) {
+      cancelPendingStatsUpdate();
+      updateEditorStats();
+      return;
+    }
+    scheduleEditorStatsUpdate();
   },
 });
 
@@ -406,9 +418,26 @@ function syncEditorPinButton(pinned) {
   );
 }
 
+function cancelPendingStatsUpdate() {
+  if (statsTimer !== null) {
+    clearTimeout(statsTimer);
+    statsTimer = null;
+  }
+}
+
+function scheduleEditorStatsUpdate() {
+  cancelPendingStatsUpdate();
+  statsTimer = setTimeout(() => {
+    statsTimer = null;
+    updateEditorStats();
+  }, STATS_DEBOUNCE_MS);
+}
+
 function updateEditorStats(htmlOverride = null) {
-  const html = htmlOverride !== null ? htmlOverride : noteEditorEl.innerHTML;
-  const plainBody = extractBodyPlainText(html);
+  const plainBody =
+    htmlOverride !== null
+      ? extractBodyPlainText(htmlOverride)
+      : extractDomBodyPlainText(noteEditorEl);
   const { words, chars } = countTextStats(plainBody);
   editorStatsEl.textContent = formatNoteStats(words, chars);
 }
@@ -541,6 +570,7 @@ async function openEditor(id, { focus = null } = {}) {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
+  cancelPendingStatsUpdate();
   resetEditorCopyFeedback();
 
   currentNotebookId = notebook.id;
@@ -572,6 +602,7 @@ async function openEditor(id, { focus = null } = {}) {
 
 async function showOverview() {
   editorController.closeMenus();
+  cancelPendingStatsUpdate();
   await flushSave();
   resetEditorCopyFeedback();
   stopEditorRefreshTimer();
@@ -899,6 +930,7 @@ function bindEvents() {
         clearTimeout(saveTimer);
         saveTimer = null;
       }
+      cancelPendingStatsUpdate();
       isDirty = false;
       if (pendingSavePayload?.id === idToDelete) {
         pendingSavePayload = null;

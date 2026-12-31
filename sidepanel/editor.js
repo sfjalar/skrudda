@@ -560,7 +560,7 @@ export function createEditorController({
       restoreSelectionState(titleEl, editorEl, entry.selection);
       updateToolbarState();
       updateHistoryButtons(false);
-      onChange?.();
+      onChange?.({ source: 'history' });
     } finally {
       isApplyingHistory = false;
     }
@@ -847,7 +847,7 @@ export function createEditorController({
     if (recordHistory) {
       commitHistoryNow();
     }
-    onChange?.();
+    onChange?.({ source: 'body', immediate: true });
   }
 
   function tryConvertMarkdownHeading() {
@@ -943,7 +943,7 @@ export function createEditorController({
     syncEmptyState();
     updateToolbarState();
     commitHistoryNow();
-    onChange?.();
+    onChange?.({ source: 'body', immediate: true });
     return true;
   }
 
@@ -1046,7 +1046,7 @@ export function createEditorController({
     syncEmptyState();
     updateToolbarState();
     commitHistoryNow();
-    onChange?.();
+    onChange?.({ source: 'body', immediate: true });
     return true;
   }
 
@@ -1155,7 +1155,7 @@ export function createEditorController({
     syncEmptyState();
     updateToolbarState();
     commitHistoryNow();
-    onChange?.();
+    onChange?.({ source: 'body', immediate: true });
     return true;
   }
 
@@ -1297,7 +1297,7 @@ export function createEditorController({
     syncEmptyState();
     updateToolbarState();
     commitHistoryNow();
-    onChange?.();
+    onChange?.({ source: 'body', immediate: true });
     return true;
   }
 
@@ -1532,7 +1532,7 @@ export function createEditorController({
     syncEmptyState();
     updateToolbarState();
     commitHistoryNow();
-    onChange?.();
+    onChange?.({ source: 'body', immediate: true });
   }
 
   function insertPlainTextAtSelection(text) {
@@ -1758,7 +1758,7 @@ export function createEditorController({
     insertPlainTextAtSelection(singleLine);
     normalizeTitleDom();
     commitHistoryNow();
-    onChange?.();
+    onChange?.({ source: 'title' });
   });
 
   addListener(titleEl, 'drop', (e) => {
@@ -1773,8 +1773,11 @@ export function createEditorController({
       return;
     }
 
+    const internalMove = isInternalMoveDrop(dragState, e);
+    const movedFromEditor = internalMove && dragState?.source === 'editor';
+
     commitHistoryNow();
-    if (isInternalMoveDrop(dragState, e)) {
+    if (internalMove) {
       placeCaretForInternalMove(dropRange, titleEl, dragState);
     } else {
       setCaretFromDropEvent(e, titleEl);
@@ -1783,7 +1786,7 @@ export function createEditorController({
     normalizeTitleDom();
     updateToolbarState();
     commitHistoryNow();
-    onChange?.();
+    onChange?.(movedFromEditor ? { source: 'body', immediate: true } : { source: 'title' });
   });
 
   addListener(titleEl, 'input', () => {
@@ -1793,7 +1796,7 @@ export function createEditorController({
       titleEl.innerHTML = '';
     }
     scheduleHistoryCommit();
-    onChange?.();
+    onChange?.({ source: 'title' });
   });
 
   addListener(titleEl, 'focus', () => {
@@ -2000,7 +2003,7 @@ export function createEditorController({
     syncEmptyState();
     updateToolbarState();
     commitHistoryNow();
-    onChange?.();
+    onChange?.({ source: 'body', immediate: true });
   });
 
   addListener(editorEl, 'drop', (e) => {
@@ -2027,7 +2030,7 @@ export function createEditorController({
     syncEmptyState();
     updateToolbarState();
     commitHistoryNow();
-    onChange?.();
+    onChange?.({ source: 'body', immediate: true });
   });
 
   addListener(editorEl, 'input', () => {
@@ -2045,7 +2048,7 @@ export function createEditorController({
     }
     scheduleToolbarStateUpdate();
     scheduleHistoryCommit();
-    onChange?.();
+    onChange?.({ source: 'body' });
   });
 
   addListener(editorEl, 'focus', () => {
