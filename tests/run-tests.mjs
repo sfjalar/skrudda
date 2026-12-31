@@ -4887,6 +4887,78 @@ describe('Overview keyed card reconciliation, icon caching & CSS containment', (
     }
   });
 
+  it('createIcon isolates template caches per document without ownerDocument and falls back when cloneNode is absent', () => {
+    const prevDoc = globalThis.document;
+    const makeLightDoc = (withClone) => {
+      let nsCalls = 0;
+      const makeEl = (tag) => {
+        const el = {
+          tagName: tag.toUpperCase(),
+          attrs: new Map(),
+          children: [],
+          setAttribute(k, v) {
+            this.attrs.set(k, String(v));
+          },
+          getAttribute(k) {
+            return this.attrs.get(k) ?? null;
+          },
+          appendChild(child) {
+            this.children.push(child);
+            return child;
+          },
+        };
+        if (withClone) {
+          el.cloneNode = (deep) => {
+            const copy = makeEl(tag);
+            for (const [k, v] of el.attrs) copy.attrs.set(k, v);
+            if (deep) {
+              for (const child of el.children) copy.children.push(child.cloneNode(true));
+            }
+            return copy;
+          };
+        }
+        return el;
+      };
+      return {
+        getNsCalls: () => nsCalls,
+        doc: {
+          createElementNS(_ns, tag) {
+            nsCalls += 1;
+            return makeEl(tag);
+          },
+        },
+      };
+    };
+
+    const docA = makeLightDoc(true);
+    const docB = makeLightDoc(true);
+    const docNoClone = makeLightDoc(false);
+
+    try {
+      globalThis.document = docA.doc;
+      const a1 = createIcon('check', 18);
+      const a2 = createIcon('check', 18);
+      assert.equal(docA.getNsCalls(), 2, 'docA builds one cached template');
+      assert.notEqual(a1, a2);
+
+      globalThis.document = docB.doc;
+      const b1 = createIcon('check', 18);
+      const b2 = createIcon('check', 18);
+      assert.equal(docB.getNsCalls(), 2, 'docB must not reuse docA template even without ownerDocument');
+      assert.notEqual(b1, b2);
+
+      globalThis.document = docNoClone.doc;
+      const nc1 = createIcon('check', 18);
+      const nc2 = createIcon('check', 18);
+      assert.notEqual(nc1, nc2, 'fallback without cloneNode must return fresh elements');
+      assert.equal(nc1.attrs.get('width'), '18');
+      assert.equal(nc2.children[0].attrs.get('d'), ICON_PATHS.check);
+    } finally {
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+    }
+  });
+
   it('sidepanel/styles.css applies content-visibility and contain-intrinsic-size to .notebook-card and omits text-wrap: pretty on .notebook-card-title', () => {
     const stylesCss = readUtf8('sidepanel', 'styles.css');
 
@@ -4897,8 +4969,8 @@ describe('Overview keyed card reconciliation, icon caching & CSS containment', (
       '.notebook-card must declare content-visibility: auto',
     );
     assert.ok(
-      cardRules.some((body) => /\bcontain-intrinsic-size\s*:\s*auto\s+94px\b/.test(body)),
-      '.notebook-card must declare contain-intrinsic-size: auto 94px',
+      cardRules.some((body) => /\bcontain-intrinsic-size\s*:\s*auto\s+none\s+auto\s+94px\b/.test(body)),
+      '.notebook-card must declare contain-intrinsic-size: auto none auto 94px',
     );
 
     const titleRules = getCssRuleBodies(stylesCss, '.notebook-card-title');
@@ -4911,6 +4983,8 @@ describe('Overview keyed card reconciliation, icon caching & CSS containment', (
       );
     }
   });
+
+  let reconcileImportCounter = 0;
 
   it('reuses keyed <article> nodes across pin, sort, and search, updates h2/h3 on group transitions, preserves copyBtn feedback, and restores pin focus', async () => {
     const prevDoc = globalThis.document;
@@ -4928,7 +5002,6 @@ describe('Overview keyed card reconciliation, icon caching & CSS containment', (
     let nextTimerId = 1;
 
     const store = new Map();
-    const changeListeners = new Set();
     const now = Date.now();
     const initialRecords = [
       { id: 'nb-1', title: 'Delta', createdAt: now - 4000, updatedAt: now - 1000, pinned: false },
@@ -5000,7 +5073,7 @@ describe('Overview keyed card reconciliation, icon caching & CSS containment', (
     };
 
     try {
-      await import(`../sidepanel/app.js?reconcile-test=${Date.now()}`);
+      await import(`../sidepanel/app.js?reconcile-test=${++reconcileImportCounter}`);
       await flushMicrotasks();
 
       const notebookListEl = env.elementsById.get('notebook-list');
@@ -5116,6 +5189,243 @@ describe('Overview keyed card reconciliation, icon caching & CSS containment', (
       pendingTimeouts.clear();
       pendingIntervals.clear();
       setStorageAdapter(null);
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+      if (prevNode === undefined) delete globalThis.Node;
+      else globalThis.Node = prevNode;
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: prevNavigator,
+      });
+      globalThis.setTimeout = prevSetTimeout;
+      globalThis.clearTimeout = prevClearTimeout;
+      globalThis.setInterval = prevSetInterval;
+      globalThis.clearInterval = prevClearInterval;
+    }
+  });
+
+  it('syncs title, preview (add/update/remove), aria-labels, and timestamps in place, uses moveBefore, shares Date.now() per refresh tick, and ignores detached copy completions', async () => {
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevNode = globalThis.Node;
+    const prevChrome = globalThis.chrome;
+    const prevNavigator = globalThis.navigator;
+    const prevDateNow = Date.now;
+    const prevSetTimeout = globalThis.setTimeout;
+    const prevClearTimeout = globalThis.clearTimeout;
+    const prevSetInterval = globalThis.setInterval;
+    const prevClearInterval = globalThis.clearInterval;
+
+    const env = createOverviewMockDom();
+    const pendingTimeouts = new Map();
+    const pendingIntervals = new Map();
+    const storageListeners = new Set();
+    let nextTimerId = 1;
+    let currentNow = new Date(2026, 11, 26, 15, 30, 0).getTime();
+    let dateNowCalls = 0;
+
+    Date.now = () => {
+      dateNowCalls += 1;
+      return currentNow;
+    };
+
+    const store = new Map();
+    const records = [
+      { id: 'c-1', title: 'Fyrsta', createdAt: currentNow - 3000, updatedAt: currentNow - 10_000, pinned: false },
+      { id: 'c-2', title: 'Önnur', createdAt: currentNow - 2000, updatedAt: currentNow - 20_000, pinned: false },
+      { id: 'c-3', title: 'Þriðja', createdAt: currentNow - 1000, updatedAt: new Date(2026, 11, 20, 12, 0, 0).getTime(), pinned: false },
+    ];
+    store.set(STORAGE_INDEX_KEY, records);
+    store.set(getNotebookBodyKey('c-1'), '');
+    store.set(getNotebookBodyKey('c-2'), '<p>Upphaf</p>');
+    store.set(getNotebookBodyKey('c-3'), '<p>Gömul</p>');
+
+    setStorageAdapter({
+      async get(key) {
+        return store.has(key) ? structuredClone(store.get(key)) : undefined;
+      },
+      async getMany(keys) {
+        const result = {};
+        for (const k of keys) {
+          if (store.has(k)) result[k] = structuredClone(store.get(k));
+        }
+        return result;
+      },
+      async set(key, value) {
+        store.set(key, structuredClone(value));
+      },
+      async remove(key) {
+        store.delete(key);
+      },
+    });
+
+    globalThis.chrome = {
+      storage: {
+        onChanged: {
+          addListener(fn) {
+            storageListeners.add(fn);
+          },
+          removeListener(fn) {
+            storageListeners.delete(fn);
+          },
+        },
+      },
+    };
+
+    let resolveCopy;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText() {
+            return new Promise((resolve) => {
+              resolveCopy = resolve;
+            });
+          },
+        },
+      },
+    });
+
+    globalThis.document = env.doc;
+    globalThis.window = {
+      addEventListener() {},
+      removeEventListener() {},
+      scrollTo() {},
+    };
+    globalThis.Node = { ELEMENT_NODE, TEXT_NODE };
+    globalThis.setTimeout = (fn, delay) => {
+      const id = nextTimerId++;
+      pendingTimeouts.set(id, { fn, delay });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      pendingTimeouts.delete(id);
+    };
+    globalThis.setInterval = (fn, delay) => {
+      const id = nextTimerId++;
+      pendingIntervals.set(id, { fn, delay });
+      return id;
+    };
+    globalThis.clearInterval = (id) => {
+      pendingIntervals.delete(id);
+    };
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 16; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    const emitIndexChange = async (nextIndex) => {
+      store.set(STORAGE_INDEX_KEY, structuredClone(nextIndex));
+      for (const listener of storageListeners) {
+        listener({ [STORAGE_INDEX_KEY]: { newValue: structuredClone(nextIndex) } }, 'local');
+      }
+      await flushMicrotasks();
+    };
+
+    try {
+      await import(`../sidepanel/app.js?reconcile-test=${++reconcileImportCounter}`);
+      await flushMicrotasks();
+
+      const notebookListEl = env.elementsById.get('notebook-list');
+      const sortSelectEl = env.elementsById.get('sort-select');
+      const searchInput = env.elementsById.get('notebook-search');
+
+      const c1Article = notebookListEl.querySelectorAll('.notebook-card').find((el) => el.dataset.id === 'c-1');
+      const c2Article = notebookListEl.querySelectorAll('.notebook-card').find((el) => el.dataset.id === 'c-2');
+      assert.equal(c1Article.querySelector('.notebook-card-preview'), null);
+
+      // 1. In-place sync: rename c-1, add preview to c-1, update c-2 preview, update c-1 timestamp
+      currentNow += 120_000;
+      store.set(getNotebookBodyKey('c-1'), '<p>Nýr texti</p>');
+      store.set(getNotebookBodyKey('c-2'), '<p>Breytt forsýn</p>');
+      await emitIndexChange([
+        { ...records[0], title: 'Endurnefnd', updatedAt: currentNow - 120_000 },
+        { ...records[1], updatedAt: records[1].updatedAt },
+        records[2],
+      ]);
+
+      const c1After = notebookListEl.querySelectorAll('.notebook-card').find((el) => el.dataset.id === 'c-1');
+      assert.equal(c1After, c1Article, 'c-1 <article> must be reused on in-place sync');
+      assert.equal(c1Article.querySelector('.notebook-card-title').textContent, 'Endurnefnd');
+      assert.equal(c1Article.querySelector('.notebook-card-preview').textContent, 'Nýr texti');
+      assert.equal(c1Article.querySelector('.notebook-card-time').textContent, 'Breytt fyrir 2 mín.');
+      assert.equal(c1Article.querySelector('button[data-action="pin"]').getAttribute('aria-label'), 'Festa Endurnefnd');
+      assert.equal(c1Article.querySelector('button[data-action="duplicate"]').getAttribute('aria-label'), 'Tvöfalda Endurnefnd');
+      assert.equal(c1Article.querySelector('button[data-action="copy"]').getAttribute('aria-label'), 'Afrita Endurnefnd');
+      assert.equal(c1Article.querySelector('button[data-action="delete"]').getAttribute('aria-label'), 'Eyða Endurnefnd');
+      assert.equal(c2Article.querySelector('.notebook-card-preview').textContent, 'Breytt forsýn');
+
+      // Remove preview when body becomes empty again
+      store.set(getNotebookBodyKey('c-1'), '');
+      await emitIndexChange([
+        { ...records[0], title: 'Endurnefnd', updatedAt: currentNow - 120_000 },
+        { ...records[1], updatedAt: records[1].updatedAt },
+        records[2],
+      ]);
+      assert.equal(c1Article.querySelector('.notebook-card-preview'), null, 'preview element must be removed when body becomes empty');
+
+      // 2. moveBefore is preferred over insertBefore when reordering connected nodes
+      let moveBeforeCalls = 0;
+      notebookListEl.moveBefore = function moveBefore(node, refNode) {
+        moveBeforeCalls += 1;
+        return this.insertBefore(node, refNode);
+      };
+      sortSelectEl.value = 'title';
+      sortSelectEl.dispatchEvent('change');
+      await flushMicrotasks();
+      assert.ok(moveBeforeCalls > 0, 'reconcileChildren must call moveBefore when available on connected nodes');
+
+      // 3. refreshOverviewTimestamps shares a single Date.now() call across cards
+      dateNowCalls = 0;
+      const intervalEntries = [...pendingIntervals.values()];
+      assert.equal(intervalEntries.length, 1);
+      const timeElWrites = [];
+      for (const card of notebookListEl.querySelectorAll('.notebook-card')) {
+        const timeEl = card.querySelector('.notebook-card-time');
+        const origText = timeEl.textContent;
+        Object.defineProperty(timeEl, 'textContent', {
+          configurable: true,
+          get() {
+            return origText;
+          },
+          set(val) {
+            timeElWrites.push({ id: card.dataset.id, val });
+          },
+        });
+      }
+      intervalEntries[0].fn();
+      assert.equal(dateNowCalls, 1, 'refreshOverviewTimestamps must call Date.now() once per tick');
+      assert.equal(timeElWrites.length, 0, 'refreshOverviewTimestamps must skip unchanged textContent writes');
+
+      // 4. Detached card copy completion must not mutate button or schedule feedback timer
+      const c1CopyBtn = c1Article.querySelector('button[data-action="copy"]');
+      c1CopyBtn.dispatchEvent('click');
+      await flushMicrotasks();
+      assert.equal(typeof resolveCopy, 'function');
+
+      // Filter out c-1 before clipboard promise resolves
+      searchInput.value = 'Gömul';
+      searchInput.dispatchEvent('input');
+      assert.equal(c1CopyBtn.isConnected, false);
+
+      pendingTimeouts.clear();
+      resolveCopy();
+      await flushMicrotasks();
+
+      assert.equal(c1CopyBtn.title, 'Afrita', 'detached copy button title must not change to Afritað!');
+      assert.equal(c1CopyBtn.getAttribute('aria-label'), 'Afrita Endurnefnd', 'detached copy button aria-label must not change');
+      assert.equal(pendingTimeouts.size, 0, 'detached copy completion must not schedule a 1500ms feedback timer');
+    } finally {
+      pendingTimeouts.clear();
+      pendingIntervals.clear();
+      setStorageAdapter(null);
+      Date.now = prevDateNow;
+      if (prevChrome === undefined) delete globalThis.chrome;
+      else globalThis.chrome = prevChrome;
       if (prevDoc === undefined) delete globalThis.document;
       else globalThis.document = prevDoc;
       if (prevWin === undefined) delete globalThis.window;

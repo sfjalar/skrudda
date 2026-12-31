@@ -241,12 +241,12 @@ function clearSearch({ focusInput = false } = {}) {
   }
 }
 
-function createNotebookCardRecord(notebook, headingTag = 'h2') {
+function createNotebookCardRecord(notebook, headingTag = 'h2', now = Date.now()) {
   const displayTitle = notebook.title || DEFAULT_TITLE;
   const isPinned = notebook.pinned === true;
   const html = notebook.html ?? '';
   const previewText = getNotebookPreview(html);
-  const timeText = formatRelativeTime(notebook.updatedAt);
+  const timeText = formatRelativeTime(notebook.updatedAt, now);
 
   const article = document.createElement('article');
   article.className = isPinned ? 'notebook-card notebook-card-pinned' : 'notebook-card';
@@ -335,11 +335,11 @@ function createNotebookCardRecord(notebook, headingTag = 'h2') {
   };
 }
 
-function syncNotebookCardRecord(record, notebook, headingTag) {
+function syncNotebookCardRecord(record, notebook, headingTag, now = Date.now()) {
   const displayTitle = notebook.title || DEFAULT_TITLE;
   const isPinned = notebook.pinned === true;
   const html = notebook.html ?? '';
-  const timeText = formatRelativeTime(notebook.updatedAt);
+  const timeText = formatRelativeTime(notebook.updatedAt, now);
 
   const titleChanged = record.displayTitle !== displayTitle;
   const pinnedChanged = record.isPinned !== isPinned;
@@ -411,13 +411,13 @@ function syncNotebookCardRecord(record, notebook, headingTag) {
   record.isPinned = isPinned;
 }
 
-function getOrSyncCardArticle(notebook, headingTag) {
+function getOrSyncCardArticle(notebook, headingTag, now = Date.now()) {
   let record = cardCache.get(notebook.id);
   if (!record) {
-    record = createNotebookCardRecord(notebook, headingTag);
+    record = createNotebookCardRecord(notebook, headingTag, now);
     cardCache.set(notebook.id, record);
   } else {
-    syncNotebookCardRecord(record, notebook, headingTag);
+    syncNotebookCardRecord(record, notebook, headingTag, now);
   }
   return record.article;
 }
@@ -485,6 +485,12 @@ function reconcileChildren(container, desiredNodes) {
   for (const node of desiredNodes) {
     if (node === cursor) {
       cursor = cursor.nextSibling;
+    } else if (
+      node.isConnected &&
+      container.isConnected &&
+      typeof container.moveBefore === 'function'
+    ) {
+      container.moveBefore(node, cursor);
     } else {
       container.insertBefore(node, cursor);
     }
@@ -541,6 +547,7 @@ function renderOverview() {
     return;
   }
 
+  const now = Date.now();
   const pinnedNotebooks = [];
   const unpinnedNotebooks = [];
   for (const nb of visibleNotebooks) {
@@ -554,7 +561,7 @@ function renderOverview() {
   if (pinnedNotebooks.length === 0) {
     notebookListEl.classList.remove('is-grouped');
     notebookListEl.setAttribute('role', 'list');
-    const desiredCards = visibleNotebooks.map((nb) => getOrSyncCardArticle(nb, 'h2'));
+    const desiredCards = visibleNotebooks.map((nb) => getOrSyncCardArticle(nb, 'h2', now));
     reconcileChildren(notebookListEl, desiredCards);
     if (groupSections.pinned) {
       reconcileChildren(groupSections.pinned.list, []);
@@ -567,13 +574,13 @@ function renderOverview() {
     notebookListEl.removeAttribute('role');
 
     const pinnedSection = getGroupSection('pinned', 'group-heading-pinned', 'Fest');
-    const pinnedCards = pinnedNotebooks.map((nb) => getOrSyncCardArticle(nb, 'h3'));
+    const pinnedCards = pinnedNotebooks.map((nb) => getOrSyncCardArticle(nb, 'h3', now));
     reconcileChildren(pinnedSection.list, pinnedCards);
 
     const desiredGroups = [pinnedSection.group];
     if (unpinnedNotebooks.length > 0) {
       const otherSection = getGroupSection('other', 'group-heading-other', 'Aðrar');
-      const unpinnedCards = unpinnedNotebooks.map((nb) => getOrSyncCardArticle(nb, 'h3'));
+      const unpinnedCards = unpinnedNotebooks.map((nb) => getOrSyncCardArticle(nb, 'h3', now));
       reconcileChildren(otherSection.list, unpinnedCards);
       desiredGroups.push(otherSection.group);
     } else if (groupSections.other) {
@@ -586,12 +593,13 @@ function renderOverview() {
 
 function refreshOverviewTimestamps() {
   if (viewOverview.hidden) return;
+  const now = Date.now();
   const byId = new Map(notebooks.map((nb) => [nb.id, nb]));
   for (const [id, record] of cardCache) {
     if (!record.article.isConnected) continue;
     const nb = byId.get(id);
     if (!nb) continue;
-    const nextTimeText = formatRelativeTime(nb.updatedAt);
+    const nextTimeText = formatRelativeTime(nb.updatedAt, now);
     if (record.timeText !== nextTimeText) {
       record.timeEl.textContent = nextTimeText;
       record.timeText = nextTimeText;
@@ -920,7 +928,7 @@ async function handleCardCopy(id, button) {
   const html = buildClipboardHtml(notebook.title, notebook.html);
   const plainText = extractPlainText(notebook.title, notebook.html);
   const copied = await copyRichContent({ html, plainText });
-  if (!copied) return;
+  if (!copied || !button.isConnected) return;
 
   const displayTitle = notebook.title || DEFAULT_TITLE;
   const existingTimer = cardCopyTimers.get(button);
@@ -950,7 +958,7 @@ async function handleEditorCopy() {
   const html = buildClipboardHtml(snapshot.title, snapshot.html);
   const plainText = extractPlainText(snapshot.title, snapshot.html);
   const copied = await copyRichContent({ html, plainText });
-  if (!copied) return;
+  if (!copied || !button.isConnected) return;
 
   const iconSize = getHeaderIconSize(btnCopyAll);
   if (statusResetTimer !== null) {
