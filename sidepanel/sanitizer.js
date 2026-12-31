@@ -539,6 +539,22 @@ export function sanitizeHtml(rawHtml) {
   return parts.length === 0 ? '' : parts.length === 1 ? parts[0] : parts.join('');
 }
 
+function getBulletPrefix(ulDepth) {
+  if (ulDepth < BULLET_PREFIXES.length) {
+    return BULLET_PREFIXES[ulDepth] || '• ';
+  }
+  return `${'  '.repeat(ulDepth - 1)}• `;
+}
+
+function finalizeBodyPlainText(text) {
+  let out = text.indexOf('\r') === -1 ? text : text.replace(/\r\n?/g, '\n');
+  out = out.replace(/[ \t]+(?=\n|$)/g, '');
+  if (out.indexOf('\n\n\n') !== -1) {
+    out = out.replace(/\n{3,}/g, '\n\n');
+  }
+  return out.trim();
+}
+
 function htmlToBodyText(html) {
   if (typeof html !== 'string' || html.length === 0) {
     return '';
@@ -739,10 +755,7 @@ function htmlToBodyText(html) {
         }
         ulDepth += 1;
       } else if (tag === 'li') {
-        const bullet = ulDepth < BULLET_PREFIXES.length
-          ? BULLET_PREFIXES[ulDepth]
-          : `${'  '.repeat(ulDepth - 1)}• `;
-        parts.push(bullet);
+        parts.push(getBulletPrefix(ulDepth));
         hasOutput = true;
         endsWithNewline = false;
       }
@@ -760,12 +773,165 @@ function htmlToBodyText(html) {
   }
 
   const raw = parts.length === 1 ? parts[0] : parts.join('');
-  const normalized = raw.indexOf('\r') === -1 ? raw : raw.replace(/\r\n?/g, '\n');
+  return finalizeBodyPlainText(raw);
+}
 
-  return normalized
-    .replace(/[ \t]+(?=\n|$)/g, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+const DOM_ELEMENT_NODE = 1;
+const DOM_TEXT_NODE = 3;
+
+const DOM_TAG_KIND = Object.freeze({
+  BR: 'br',
+  br: 'br',
+  UL: 'ul',
+  ul: 'ul',
+  OL: 'ul',
+  ol: 'ul',
+  LI: 'li',
+  li: 'li',
+  P: 'block',
+  p: 'block',
+  DIV: 'block',
+  div: 'block',
+  H1: 'block',
+  h1: 'block',
+  H2: 'block',
+  h2: 'block',
+  H3: 'block',
+  h3: 'block',
+  H4: 'block',
+  h4: 'block',
+  H5: 'block',
+  h5: 'block',
+  H6: 'block',
+  h6: 'block',
+  STRONG: 'inline',
+  strong: 'inline',
+  B: 'inline',
+  b: 'inline',
+  EM: 'inline',
+  em: 'inline',
+  I: 'inline',
+  i: 'inline',
+  S: 'inline',
+  s: 'inline',
+  STRIKE: 'inline',
+  strike: 'inline',
+  DEL: 'inline',
+  del: 'inline',
+  MARK: 'inline',
+  mark: 'inline',
+  SPAN: 'inline',
+  span: 'inline',
+  SCRIPT: 'drop',
+  script: 'drop',
+  STYLE: 'drop',
+  style: 'drop',
+  NOSCRIPT: 'drop',
+  noscript: 'drop',
+  IFRAME: 'drop',
+  iframe: 'drop',
+  OBJECT: 'drop',
+  object: 'drop',
+  EMBED: 'drop',
+  embed: 'drop',
+  SVG: 'drop',
+  svg: 'drop',
+  TEMPLATE: 'drop',
+  template: 'drop',
+});
+
+/**
+ * Extracts readable plain text directly from an editor DOM root element
+ * without reading `innerHTML` or running `sanitizeHtml`.
+ * Matches `extractBodyPlainText(html)` rules for blocks, `<br>`, and nested lists.
+ * @param {Node | null | undefined} rootEl
+ * @returns {string}
+ */
+export function extractDomBodyPlainText(rootEl) {
+  if (!rootEl || !rootEl.childNodes || rootEl.childNodes.length === 0) {
+    return '';
+  }
+
+  const chunks = [];
+  let hasContent = false;
+  let endsWithNewline = false;
+  let ulDepth = 0;
+
+  function walkChildren(parent) {
+    const children = parent.childNodes;
+    const childLen = children ? children.length : 0;
+
+    for (let i = 0; i < childLen; i += 1) {
+      const node = children[i];
+      const nodeType = node.nodeType;
+
+      if (nodeType === DOM_TEXT_NODE) {
+        const value = node.nodeValue;
+        if (value && value.length > 0) {
+          chunks.push(value);
+          hasContent = true;
+          endsWithNewline = value.charCodeAt(value.length - 1) === 10;
+        }
+        continue;
+      }
+
+      if (nodeType !== DOM_ELEMENT_NODE) {
+        continue;
+      }
+
+      const rawTag = node.tagName;
+      let kind = DOM_TAG_KIND[rawTag];
+      if (kind === undefined && rawTag) {
+        const lower = rawTag.toLowerCase();
+        kind = DROP_TAGS.has(lower) ? 'drop' : DOM_TAG_KIND[lower] || 'inline';
+      }
+
+      if (kind === 'drop') {
+        continue;
+      }
+
+      if (kind === 'br') {
+        chunks.push('\n');
+        hasContent = true;
+        endsWithNewline = true;
+      } else if (kind === 'ul') {
+        if (ulDepth >= 1 && hasContent && !endsWithNewline) {
+          chunks.push('\n');
+          hasContent = true;
+          endsWithNewline = true;
+        }
+        ulDepth += 1;
+        walkChildren(node);
+        ulDepth = Math.max(0, ulDepth - 1);
+        if (ulDepth === 0) {
+          chunks.push('\n');
+          hasContent = true;
+          endsWithNewline = true;
+        }
+      } else if (kind === 'li') {
+        chunks.push(getBulletPrefix(ulDepth));
+        hasContent = true;
+        endsWithNewline = false;
+        walkChildren(node);
+        if (!endsWithNewline) {
+          chunks.push('\n');
+          hasContent = true;
+          endsWithNewline = true;
+        }
+      } else if (kind === 'block') {
+        walkChildren(node);
+        chunks.push('\n');
+        hasContent = true;
+        endsWithNewline = true;
+      } else {
+        walkChildren(node);
+      }
+    }
+  }
+
+  walkChildren(rootEl);
+  if (!hasContent) return '';
+  return finalizeBodyPlainText(chunks.join(''));
 }
 
 const HIGHLIGHT_INLINE_STYLE = 'background-color:#DBEAFE;color:#0F172A;';
