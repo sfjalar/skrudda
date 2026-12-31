@@ -4233,6 +4233,20 @@ describe('live body stats — DOM walker parity, debouncing, source metadata & O
     }
   });
 
+  it('extractDomBodyPlainText treats Object.prototype property names as inline elements', () => {
+    const dom = {
+      nodeType: 1,
+      tagName: 'DIV',
+      childNodes: [
+        { nodeType: 1, tagName: 'constructor', childNodes: [txt('A')] },
+        { nodeType: 1, tagName: 'toString', childNodes: [txt('B')] },
+        { nodeType: 1, tagName: 'valueOf', childNodes: [txt('C')] },
+      ],
+    };
+    assert.equal(extractDomBodyPlainText(dom), 'ABC');
+    assert.deepEqual(countTextStats(extractDomBodyPlainText(dom)), { words: 1, chars: 3 });
+  });
+
   it('single-pass countTextStats preserves edge cases for CRLF, CR, ZWSP/BOM, NBSP, and standalone bullets', () => {
     assert.deepEqual(countTextStats(''), { words: 0, chars: 0 });
     assert.deepEqual(countTextStats(' \t\n\r\n\u00A0\u3000 '), { words: 0, chars: 0 });
